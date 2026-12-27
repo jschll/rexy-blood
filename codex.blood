@@ -1,0 +1,195 @@
+/// Codex app-server (JSON-RPC over stdio), run against CLI 0.179.
+namespace rexy
+
+fn codex_thread(mut a: Agent) -> Step {
+    let reviewer = if a.approvals == "ask" { "user" } else { "auto_review" }
+    let target = if a.resume != "" { "\"threadId\":${rexy.js.q(a.resume)}," } else { "" }
+    let model = if a.model != "" { "\"model\":${rexy.js.q(a.model)}," } else { "" }
+    let method = if a.resume != "" { "thread/resume" } else { "thread/start" }
+    Step.line(a.call(method, "{$target$model\"cwd\":${rexy.js.q(a.dir)},\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"$reviewer\",\"sandbox\":\"workspace-write\",\"config\":{\"sandbox_workspace_write.network_access\":false}}"))
+}
+
+fn codex_prompt(mut a: Agent, input: str) -> Step {
+    let effort = if a.effort != "" { "\"effort\":${rexy.js.q(a.effort)}," } else { "" }
+    let session = rexy.js.q(a.session)
+    let work = rexy.js.q(a.work)
+    Step.line(a.call("turn/start", "{\"threadId\":$session,$effort\"input\":[{\"type\":\"text\",\"text\":${rexy.js.q(input)},\"text_elements\":[]}],\"sandboxPolicy\":{\"type\":\"workspaceWrite\",\"writableRoots\":[$work],\"networkAccess\":false,\"excludeSlashTmp\":false,\"excludeTmpdirEnvVar\":false}}"))
+}
+
+fn codex_feed(mut a: Agent, v: std.json.Value) -> Step {
+    let method = rexy.js.text(v, "method")
+    if method != "" && rexy.js.has(v, "id") { return codex_request(mut a, method, v) }
+    if method != "" { return codex_note(mut a, method, v) }
+    let number = rexy.js.raw(v, "id")
+    let asked = a.waiting.remove(number) ?? ""
+    let answer = a.steered.remove(number) ?? ""
+    if rexy.js.has(v, "error") {
+        let why = rexy.js.text(v, "error.message")
+        if asked == "turn/start" { return a.ended(.Failed, why) }
+        if asked == "turn/steer" { return Step.event(.Undelivered { text: answer }) }
+        if asked == "turn/interrupt" { return Step.event(.Notice { text: "Codex did not take the interrupt: $why" }) }
+        return broken("Codex $asked failed: $why")
+    }
+    if asked == "initialize" {
+        let out = Step.line("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}")
+        out.send.push(a.call("account/read", "{\"refreshToken\":false}"))
+        return out
+    }
+    if asked == "account/read" {
+        if !rexy.js.has(v, "result.account") && rexy.js.flag(v, "result.requiresOpenaiAuth") {
+            return Step.event(.Broken { fault: .SignIn, text: "Codex is not signed in. Run codex login." })
+        }
+        let plan = rexy.js.text(v, "result.account.planType")
+        a.account = if plan != "" { plan } else { rexy.js.text(v, "result.account.type") }
+        return codex_thread(mut a)
+    }
+    if asked == "thread/start" || asked == "thread/resume" { return codex_started(mut a, v) }
+    if asked == "turn/start" {
+        // A short turn can complete before this reply is read.
+        if a.active { a.turn = rexy.js.text(v, "result.turn.id") }
+    }
+    Step.none()
+}
+
+/// Codex must confirm the sandbox and the reviewer rexy asked for before any task is sent.
+fn codex_started(mut a: Agent, v: std.json.Value) -> Step {
+    let want = if a.approvals == "ask" { "user" } else { "auto_review" }
+    let safe = rexy.js.text(v, "result.sandbox.type") == "workspaceWrite" && !rexy.js.flag(v, "result.sandbox.networkAccess")
+    if !safe || rexy.js.text(v, "result.approvalPolicy") != "on-request" || rexy.js.text(v, "result.approvalsReviewer") != want {
+        return Step.event(.Broken { fault: .Provider, text: "Codex did not enable workspace-write sandboxing with $want approval." })
+    }
+    let session = rexy.js.text(v, "result.thread.id")
+    if a.resume != "" && session != a.resume {
+        return Step.event(.Broken { fault: .Provider, text: "Codex opened a different thread than the one being resumed." })
+    }
+    a.session = session
+    a.used = rexy.js.text(v, "result.model")
+    a.became_ready()
+}
+
+fn codex_paths(v: std.json.Value, at: str) -> str {
+    let out: Vec<str> = []
+    for change in rexy.js.list(v, at) {
+        let target = rexy.js.text(change, "kind.move_path")
+        let path = rexy.js.text(change, "path")
+        out.push(if target != "" { "$path -> $target" } else { path })
+    }
+    std.text.join(out, ", ")
+}
+
+fn codex_note(mut a: Agent, method: str, v: std.json.Value) -> Step {
+    if method == "serverRequest/resolved" { return Step.event(.Withdrawn { native: rexy.js.raw(v, "params.requestId") }) }
+    // Kept for every thread, because a subagent's change is approved here too.
+    if method == "item/started" && rexy.js.text(v, "params.item.type") == "fileChange" { a.changes.insert(rexy.js.text(v, "params.item.id"), codex_paths(v, "params.item.changes")) }
+    if method == "item/fileChange/patchUpdated" { a.changes.insert(rexy.js.text(v, "params.itemId"), codex_paths(v, "params.changes")) }
+    if !a.active || rexy.js.text(v, "params.threadId") != a.session { return Step.none() }
+    if method == "turn/started" { a.turn = rexy.js.text(v, "params.turn.id") }
+    if method == "turn/completed" {
+        let how = rexy.js.text(v, "params.turn.status")
+        if how == "completed" { return a.ended(.Completed, "") }
+        if how == "interrupted" { return a.ended(.Interrupted, "interrupted") }
+        return a.ended(.Failed, "${rexy.js.text(v, "params.turn.error.message")} ${rexy.js.raw(v, "params.turn.error.codexErrorInfo")}")
+    }
+    if method == "model/rerouted" {
+        a.used = rexy.js.text(v, "params.toModel")
+        return Step.event(.Model { name: a.used.clone() })
+    }
+    let kind = rexy.js.text(v, "params.item.type")
+    // Codex goes on working or sleeps after such a question, so no request arrives and the turn stays open.
+    let questions = rexy.js.list(v, "params.item.questions")
+    if method == "item/completed" && kind == "agentMessage" && questions.len() > 0 {
+        let out: Vec<Question> = []
+        for item in questions {
+            let title = rexy.js.text(item, "title")
+            out.push(Question { id: title.clone(), text: title, options: options_of(rexy.js.list(item, "options"), "label") })
+        }
+        return a.ask(.Question, "Codex needs input", "", out, rexy.js.raw(v, "params.item.id"), "async", "null")
+    }
+    if method == "item/completed" && kind == "agentMessage" { return Step.event(.Message { text: rexy.js.text(v, "params.item.text") }) }
+    if method == "item/started" {
+        if kind == "commandExecution" { return Step.event(.Tool { title: rexy.js.text(v, "params.item.command") }) }
+        if kind == "fileChange" {
+            return Step.event(.Tool { title: "Change ${codex_paths(v, "params.item.changes")}" })
+        }
+        if kind == "mcpToolCall" { return Step.event(.Tool { title: "${rexy.js.text(v, "params.item.server")}/${rexy.js.text(v, "params.item.tool")}" }) }
+    }
+    Step.none()
+}
+
+/// Everything that widens what an approval allows, so nobody approves it unseen.
+fn codex_detail(a: Agent, p: std.json.Value) -> str {
+    let out: Vec<str> = []
+    let reason = rexy.js.text(p, "reason")
+    if reason != "" { out.push(reason) }
+    let paths = a.changes.lookup(rexy.js.text(p, "itemId")) ?? ""
+    if paths != "" { out.push("Files: $paths") }
+    let dir = rexy.js.text(p, "cwd")
+    if dir != "" { out.push("In: $dir") }
+    if rexy.js.has(p, "networkApprovalContext") { out.push("Network access: ${rexy.js.raw(p, "networkApprovalContext")}") }
+    if rexy.js.has(p, "additionalPermissions") { out.push("Additional permissions: ${rexy.js.raw(p, "additionalPermissions")}") }
+    std.text.join(out, "\n  ")
+}
+
+fn codex_request(mut a: Agent, method: str, v: std.json.Value) -> Step {
+    let native = rexy.js.raw(v, "id")
+    let p = rexy.js.at(v, "params")
+    let detail = codex_detail(a, p)
+    if method == "item/commandExecution/requestApproval" {
+        let what = if rexy.js.text(p, "kind") == "writeStdin" { "Type into a running command" } else { "Run command" }
+        return a.ask(.Permission, "$what: ${rexy.js.text(p, "command")}", detail, [], native, method, "null")
+    }
+    if method == "item/fileChange/requestApproval" {
+        let root = rexy.js.text(p, "grantRoot")
+        let title = if root != "" { "Change files under $root" } else { "Change files" }
+        return a.ask(.Permission, title, detail, [], native, method, "null")
+    }
+    if method == "item/permissions/requestApproval" {
+        let wanted = rexy.js.raw(p, "permissions")
+        return a.ask(.Permission, "Grant for this turn: $wanted", detail, [], native, method, wanted)
+    }
+    if method == "item/tool/requestUserInput" {
+        let questions: Vec<Question> = []
+        for item in rexy.js.list(p, "questions") {
+            questions.push(Question { id: rexy.js.text(item, "id"), text: rexy.js.text(item, "question"), options: options_of(rexy.js.list(item, "options"), "label") })
+        }
+        return a.ask(.Question, "Codex needs input", "", questions, native, method, "null")
+    }
+    if method == "mcpServer/elicitation/request" {
+        return Step { send: ["{\"jsonrpc\":\"2.0\",\"id\":$native,\"result\":{\"action\":\"decline\",\"content\":null,\"_meta\":null}}"], events: [.Notice { text: "Declined an MCP form request." }] }
+    }
+    Step.line("{\"jsonrpc\":\"2.0\",\"id\":$native,\"error\":{\"code\":-32601,\"message\":\"Method not supported by rexy\"}}")
+}
+
+/// An answer to a question that Codex asked without waiting goes into the running turn.
+fn codex_steer(mut a: Agent, ask: Ask, d: Decision) -> Step {
+    let out: Vec<str> = []
+    if d is .Answer(values) {
+        for i in 0..ask.questions.len() { if i < values.len() { out.push("${ask.questions[i].text}\nAnswer: ${values[i]}") } }
+    } else { out.push("The user declined to answer.") }
+    let text = std.text.join(out, "\n\n")
+    if a.turn == "" { return Step.event(.Undelivered { text }) }
+    let line = a.call("turn/steer", "{\"threadId\":${rexy.js.q(a.session)},\"expectedTurnId\":${rexy.js.q(a.turn)},\"input\":[{\"type\":\"text\",\"text\":${rexy.js.q(text)},\"text_elements\":[]}]}")
+    a.steered.insert("${a.next}", text)
+    Step.line(line)
+}
+
+fn codex_decide(mut a: Agent, ask: Ask, d: Decision) -> Step {
+    if ask.method == "async" { return codex_steer(mut a, ask, d) }
+    let yes = d is .Approve
+    let body = if ask.method == "item/permissions/requestApproval" {
+        let granted = if yes { ask.payload.clone() } else { "{}" }
+        "{\"permissions\":$granted,\"scope\":\"turn\"}"
+    } else if ask.method == "item/tool/requestUserInput" {
+        let pairs: Vec<str> = []
+        if d is .Answer(values) {
+            for i in 0..ask.questions.len() {
+                if i < values.len() { pairs.push("${rexy.js.q(ask.questions[i].id)}:{\"answers\":[${rexy.js.q(values[i])}]}") }
+            }
+        }
+        "{\"answers\":{${std.text.join(pairs, ",")}}}"
+    } else {
+        let word = if yes { "accept" } else { "decline" }
+        "{\"decision\":\"$word\"}"
+    }
+    Step.line("{\"jsonrpc\":\"2.0\",\"id\":${ask.native},\"result\":$body}")
+}

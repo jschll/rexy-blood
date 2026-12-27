@@ -1,0 +1,416 @@
+/// The process in a worker's pane. It runs one provider session, owns `state.json`, and takes
+/// orders from files that the CLI drops into the job's inbox.
+///
+/// One loop does everything, so there are no threads and no races inside a host. The inbox is a
+/// folder instead of a socket: an order survives until a live host takes it, and nothing listens.
+namespace rexy
+
+@derive(std.Json, Eq, Show)
+pub struct Order { op: str, ask: str = "", text: str = "", values: Vec<str> = Vec.new() }
+
+struct Host {
+    job: Job
+    state: State
+    agent: Agent
+    work: str
+    /// Input the host itself sends before any queued message: the task, or the note after a crash.
+    first: str
+    last: str
+    rx: std.bytes.Bytes
+    closing: bool
+    /// After a failed or interrupted turn, queued messages wait for a person to send or resume.
+    paused: bool
+    started_ms: i64
+}
+
+const TICK_NS: u64 = 100000000
+
+pub fn host_main(id: str) -> u8 needs { Os } {
+    let lock = try { host_lock(id)? } catch { Oops { text } => { std.sys.Stdio.eprintln("rexy: $text"); return 1 } }
+    defer std.sys.Fs.close_quiet(move lock)
+    try { host_run(id)?; 0 } catch { Oops { text } => { std.sys.Stdio.eprintln("rexy: $text"); 1 } }
+}
+
+/// A status check holds this lock for an instant, so one refusal does not mean another host.
+fn host_lock(id: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Oops } {
+    for _ in 0..40u64 {
+        if take_lock(id, "host.lock") is .Some(fd) { return move fd }
+        nap(50)
+    }
+    fail Oops { text: "Another host already runs job $id" }
+}
+
+/// Marks a host start that the CLI reported as failed. Only that start is affected, not a resume.
+pub fn abandoned(job: Job) -> str needs { std.sys.Env } { job_file(job.id, "abandoned-${job.epoch}") }
+
+fn host_run(id: str) needs { Os } fails { Oops } {
+    let job = load_job(id)?
+    if exists(abandoned(job)) { fail Oops { text: "The launch of $id was given up" } }
+    check_state(id)?
+    reap_worker(id)
+    let state = load_state(id)
+    let work = job_file(id, "work")
+    // Turn 0 means no input ever left this machine, so the first start can simply be repeated.
+    let resume = if state.turn > 0 { state.session.clone() } else { "" }
+    let fresh = if resume == "" { (std.Uuid.v4() catch { _ => fail Oops { text: "No random numbers available" } }).text() } else { resume.clone() }
+    let agent = Agent.new(job, work, resume, fresh)
+    let first = if state.turn == 0 { brief(job, work, slurp(job_file(id, "task.md"))) } else if state.dispatched { continuation(work) } else { "" }
+    state.asks = []
+    state.status = .Starting
+    state.detail = ""
+    save_state(id, mut state)?
+    let cmd = std.sys.command(job.command)
+    for a in agent.args() { std.sys.arg(mut cmd, a) }
+    if job.kind == .Pi { std.sys.arg(mut cmd, if job.trust_hooks { "--approve" } else { "--no-approve" }) }
+    cmd.cwd = job.dir.clone()
+    cmd.env = .Some(worker_env(job))
+    let h = Host { job, state, agent, work, first, last: "", rx: std.bytes.Bytes.new(), closing: false, paused: false, started_ms: now_ms() }
+    say(h, "rexy ${h.job.id}: ${h.job.worker} in ${h.job.dir}\n")
+    // A closed pane must not leave the worker behind: it has its own process group, so the terminal's
+    // hangup does not reach it.
+    let signals = std.sys.Signals.open([.Hup, .Term, .Int]) catch { e => fail Oops { text: "Cannot watch signals: $e" } }
+    defer std.sys.Signals.close(move signals) ?? ()
+    // An earlier run's last error must not explain this one's.
+    let log = job_file(id, "provider.log")
+    if exists(log) { std.sys.Fs.rename(log, job_file(id, "provider-${h.job.epoch - 1}.log")) ?? () }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .File { path: log, append: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => {
+        settle(mut h, .Failed, "Cannot start ${h.job.command}: $e")
+        return
+    } }
+    remember_worker(id, child.pid().to_u64())
+    pump(mut h, mut child, signals)
+    std.sys.IoChild.abort(move child)
+    std.sys.Fs.remove(job_file(id, "worker.pid")) ?? ()
+}
+
+/// A process's start time, which tells it from a later one with the same number.
+fn born(pid: u64) -> str needs { std.sys.Process } {
+    run(["/bin/sh", "-c", "TZ=UTC LC_ALL=C exec ps -o lstart= -p $pid"], "", 5).out.trim().clone()
+}
+
+fn remember_worker(id: str, pid: u64) needs { Os } { save(job_file(id, "worker.pid"), "$pid ${born(pid)}") ?? () }
+
+/// Kills the worker that a killed host left behind, with everything it started. Two workers must
+/// never continue the same session. The start time guards against a reused process number.
+pub fn reap_worker(id: str) needs { Os } {
+    let path = job_file(id, "worker.pid")
+    let parts = slurp(path).split_once(" ") ?? { return }
+    let pid = std.num.parse_u64(parts.before) ?? 0
+    if pid > 1 && parts.after != "" && born(pid) == parts.after {
+        let _ = run(["/bin/sh", "-c", "kill -s KILL -- -$pid"], "", 5)
+    }
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// The worker's environment: ours, without rexy's own variables and without anything that would
+/// point Claude at an API key or make it believe it runs inside another Claude.
+pub fn keeps_env(kind: Kind, key: str) -> bool {
+    if key.starts_with("REXY_") { return false }
+    if kind == .Claude && (key.starts_with("ANTHROPIC_") || key.starts_with("CLAUDE_CODE_") || key == "CLAUDECODE") { return false }
+    if kind == .Opencode && (key == "OPENCODE_CONFIG_PROJECT_DISABLE" || key == "OPENCODE_DISABLE_PROJECT_CONFIG") { return false }
+    true
+}
+
+fn worker_env(job: Job) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() ?? { continue }
+        let value = e.value.to_str() ?? { continue }
+        if key != "" && keeps_env(job.kind, key) { out.push("$key=$value") }
+    }
+    if job.kind == .Opencode && !job.trust_hooks { out.push("OPENCODE_CONFIG_PROJECT_DISABLE=1"); out.push("OPENCODE_DISABLE_PROJECT_CONFIG=1") }
+    out
+}
+
+/// How long a worker may take to open its session. The tests shorten it.
+fn open_ms() -> i64 needs { std.sys.Env } { (std.num.parse_u64(env("REXY_READY_SECONDS")) ?? 90).to_i64() * 1000 }
+
+fn pump(mut h: Host, mut child: std.sys.IoChild, signals: std.sys.SignalWatcher) needs { Os } {
+    let limit = open_ms()
+    let hello = h.agent.hello()
+    apply(mut h, mut child, move hello)
+    while !h.closing {
+        let n: i64 = try { child.read_stdout_within(mut h.rx, TICK_NS)?.to_i64() } catch {
+            std.sys.IoError { kind, .. } => if kind == .TimedOut { -1 } else { 0 },
+        }
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some { return }
+        // A long line arrives in many pieces, so only a piece that ends a line is worth a search.
+        if n > 0 && has_newline(h.rx, n.to_u64()) { for line in take_lines(mut h.rx) { let step = h.agent.feed(line); apply(mut h, mut child, move step) } }
+        if exists(job_file(h.job.id, "stop")) || exists(abandoned(h.job)) {
+            let stop = h.agent.interrupt()
+            apply(mut h, mut child, move stop)
+            nap(300)
+            return
+        }
+        if n == 0 { gone(mut h); return }
+        if !h.agent.ready && now_ms() - h.started_ms > limit { settle(mut h, .Failed, "${h.job.worker} did not become ready"); return }
+        orders(mut h, mut child)
+        typed(mut h, mut child)
+        if h.agent.ready && !h.agent.active && (h.first != "" || (h.state.queue.len() > 0 && !h.paused)) && !h.closing { begin(mut h, mut child) }
+    }
+}
+
+fn has_newline(rx: std.bytes.Bytes, newest: u64) -> bool {
+    let i = rx.len() - std.num.min(newest, rx.len())
+    while i < rx.len() { if rx.view_of()[i] == '\n' { return true }; i += 1 }
+    false
+}
+
+/// Whole lines received so far. A partial line stays in `rx`.
+pub fn take_lines(mut rx: std.bytes.Bytes) -> Vec<str> {
+    let end: u64 = 0
+    let i: u64 = rx.len()
+    while i > 0 { if rx.view_of()[i - 1] == '\n' { end = i; break }; i -= 1 }
+    let out: Vec<str> = []
+    if end == 0 { return out }
+    let text = std.sys.decode_utf8_lossy(rx.view_of()[0..end].to_vec())
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(rx.view_of()[end..rx.len()])
+    rx = move rest
+    for line in text.lines() { if line.trim() != "" { out.push(line.clone()) } }
+    out
+}
+
+fn begin(mut h: Host, mut child: std.sys.IoChild) needs { Os } {
+    let own = std.mem.take(mut h.first)
+    let input = if own != "" { own } else { follow_up(h.work, h.state.queue.remove(0) ?? { return }) }
+    // An old report must never pass for the new turn's.
+    let report = std.path.join(h.work, "result.md")
+    if exists(report) { std.sys.Fs.rename(report, job_file(h.job.id, "result-${h.state.turn}.md")) ?? () }
+    h.last = ""
+    h.state.turn += 1
+    h.state.dispatched = true
+    h.state.asks = []
+    h.state.status = .Working
+    h.state.detail = ""
+    if !keep(mut h) { return }
+    let step = h.agent.prompt(input)
+    apply(mut h, mut child, move step)
+}
+
+/// Saves the state. Without a record of it, no further input may reach the worker.
+fn keep(mut h: Host) -> bool needs { Os } {
+    show_status(h)
+    try { save_state(h.job.id, mut h.state)?; true } catch { Oops { text } => {
+        std.sys.Stdio.eprintln("rexy: $text")
+        h.closing = true
+        false
+    } }
+}
+
+fn settle(mut h: Host, status: Status, detail: str) needs { Os } {
+    h.state.status = status
+    h.state.detail = clean(detail).trim().clone()
+    h.state.asks = []
+    let _ = keep(mut h)
+    say(h, "\n[${status_name(status)}] ${h.state.detail}\n")
+}
+
+fn gone(mut h: Host) needs { Os } {
+    if h.agent.ready && !h.agent.active { return }
+    died(mut h)
+}
+
+fn died(mut h: Host) needs { Os } {
+    let log = clean(slurp(job_file(h.job.id, "provider.log")))
+    let lines = log.trim().lines()
+    let last = if lines.len() > 0 { lines[lines.len() - 1].clone() } else { "no error output" }
+    let fault = fault_of(last)
+    settle(mut h, if fault == .UsageLimit { .Limited } else { .Failed }, "${h.job.worker} exited: $last")
+}
+
+fn apply(mut h: Host, mut child: std.sys.IoChild, move step: Step) needs { Os } {
+    for line in step.send {
+        let bytes = std.bytes.of_str("$line\n")
+        try { child.write_all(bytes.view_of())? } catch { _ => {
+            // It has most likely exited. Its last words say more than the failed write.
+            nap(200)
+            died(mut h)
+            h.closing = true
+            return
+        } }
+    }
+    for e in move step.events { on_event(mut h, move e) }
+}
+
+fn on_event(mut h: Host, move e: Event) needs { Os } {
+    match move e {
+        .Ready { session, model, account } => {
+            h.state.session = session
+            h.state.model = model
+            h.state.account = account
+            let _ = keep(mut h)
+        },
+        .Model { name } => { h.state.model = name; h.state.session = h.agent.session.clone(); let _ = keep(mut h) },
+        .Message { text } => { say(h, "\n${clean(text)}\n"); h.last = text },
+        .Tool { title } => say(h, "· ${first_line(clean(title))}\n"),
+        .Undelivered { text } => { let _ = enqueue(mut h, text) },
+        .Notice { text } => say(h, "! ${clean(text)}\n"),
+        .Asked { ask } => {
+            say(h, ask_text(ask))
+            h.state.asks.push(ask)
+            h.state.status = .Blocked
+            h.state.detail = "waiting for a decision"
+            let _ = keep(mut h)
+        },
+        .Withdrawn { native } => {
+            let before = h.state.asks.len()
+            h.state.asks.retain { a => a.native != native }
+            if h.state.asks.len() < before { say(h, "! The last request was withdrawn\n") }
+            unblock(mut h)
+        },
+        .Broken { fault, text } => {
+            settle(mut h, if fault == .UsageLimit { .Limited } else { .Failed }, "${fault_name(fault)}: $text")
+            h.closing = true
+        },
+        .Ended { how, fault, text } => ended(mut h, how, fault, text),
+    }
+}
+
+fn ended(mut h: Host, how: End, fault: Fault, text: str) needs { Os } {
+    h.state.dispatched = false
+    h.paused = how != .Completed
+    match how {
+        .Completed => {
+            if h.state.queue.len() > 0 { return }
+            if slurp(std.path.join(h.work, "result.md")).trim() != "" { settle(mut h, .Done, "report saved"); return }
+            let said = if h.last != "" { h.last.clone() } else { text.clone() }
+            if said.trim() == "" { settle(mut h, .Failed, "the worker ended without a report or a message"); return }
+            save(job_file(h.job.id, "last.md"), said) ?? ()
+            settle(mut h, .Done, "no report file; the last message was kept instead")
+        },
+        .Interrupted => settle(mut h, .Interrupted, text),
+        .Failed => settle(mut h, if fault == .UsageLimit { .Limited } else { .Failed }, "${fault_name(fault)}: $text"),
+    }
+}
+
+fn unblock(mut h: Host) needs { Os } {
+    if h.state.asks.len() == 0 && h.state.status == .Blocked { h.state.status = .Working; h.state.detail = "" }
+    let _ = keep(mut h)
+}
+
+/// The request `id` names. There is no default: the worker may have replaced the one the user saw.
+pub fn find_ask(asks: Vec<Ask>, id: str) -> Option<Ask> {
+    for a in asks { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+/// Applies one decision. The reply says what happened, for the CLI or the pane.
+fn decide(mut h: Host, mut child: std.sys.IoChild, id: str, d: Decision) -> str needs { Os } {
+    let .Some(ask) = find_ask(h.state.asks, id) else { return "error: no open request $id. See rexy status" }
+    if ask.kind == .Question && d is .Approve { return "error: this is a question; use answer" }
+    if ask.kind == .Permission && d is .Answer { return "error: this is a permission request; use approve or deny" }
+    if d is .Answer(values) { if values.len() != ask.questions.len() { return "error: expected ${ask.questions.len()} answer(s)" } }
+    let step = h.agent.decide(ask, d)
+    let done = ask.id.clone()
+    h.state.asks.retain { a => a.id != done }
+    apply(mut h, mut child, move step)
+    unblock(mut h)
+    "ok"
+}
+
+fn orders(mut h: Host, mut child: std.sys.IoChild) needs { Os } {
+    let inbox = job_file(h.job.id, "inbox")
+    for name in names(inbox) {
+        if !name.ends_with(".json") || h.closing { continue }
+        let path = std.path.join(inbox, name)
+        let text = slurp(path)
+        // Removed before it is acted on: after a crash an order may be lost, but never runs twice.
+        let removed = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+        if !removed { continue }
+        let order = std.json.decode<Order>(text) ?? Order { op: "", ask: "", text: "", values: [] }
+        let reply = obey(mut h, mut child, order)
+        save(std.path.join(job_file(h.job.id, "done"), name), reply) ?? ()
+    }
+}
+
+/// An idle worker counts as working from here on, so a wait right after a send never sees the
+/// finished turn before it.
+fn enqueue(mut h: Host, text: str) -> bool needs { Os } {
+    h.state.queue.push(text.clone())
+    h.paused = false
+    if h.agent.ready && !h.agent.active { h.state.status = .Working; h.state.detail = "" }
+    keep(mut h)
+}
+
+fn obey(mut h: Host, mut child: std.sys.IoChild, order: Order) -> str needs { Os } {
+    if order.op == "send" { return if enqueue(mut h, order.text) { "ok" } else { "error: cannot save the message" } }
+    if order.op == "approve" { return decide(mut h, mut child, order.ask, .Approve) }
+    if order.op == "deny" { return decide(mut h, mut child, order.ask, .Deny) }
+    if order.op == "answer" { return decide(mut h, mut child, order.ask, .Answer { values: order.values.clone() }) }
+    if order.op == "close" {
+        if h.agent.active || h.state.queue.len() > 0 { return "error: the worker is still busy" }
+        h.closing = true
+        return "ok"
+    }
+    "error: unknown order"
+}
+
+/// Input typed in the pane: y or n for a permission, a number or text for a question, otherwise a
+/// follow-up message.
+fn typed(mut h: Host, mut child: std.sys.IoChild) needs { Os } {
+    if !std.sys.Stdio.is_tty(0) || !stdin_ready() { return }
+    let rx = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut rx) ?? 0
+    let line = std.sys.decode_utf8_lossy(rx.view_of().to_vec()).trim().clone()
+    if n == 0 || line == "" { return }
+    if h.state.asks.len() == 0 { let _ = enqueue(mut h, line); return }
+    if h.state.asks.len() > 1 { say(h, "error: several requests are open; use rexy approve, deny or answer with the request's id\n"); return }
+    let ask = h.state.asks[0].clone()
+    let reply = if ask.kind == .Permission {
+        if line == "y" { decide(mut h, mut child, ask.id, .Approve) } else if line == "n" { decide(mut h, mut child, ask.id, .Deny) } else { "error: type y or n" }
+    } else if ask.questions.len() == 1 {
+        decide(mut h, mut child, ask.id, .Answer { values: [choice(ask.questions[0], line)] })
+    } else { "error: answer several questions with rexy answer" }
+    if reply != "ok" { say(h, "$reply\n") }
+}
+
+/// A number picks an option; anything else is the answer itself.
+pub fn choice(q: Question, line: str) -> str {
+    let n = std.num.parse_u64(line) ?? 0
+    if n >= 1 && n <= q.options.len() { q.options[n - 1].clone() } else { line.clone() }
+}
+
+fn stdin_ready() -> bool needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() ?? { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let n = try {
+        std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut p, mut events, .Some(0))?
+    } catch { _ => 0u64 }
+    std.sys.Poll.close(mut p) ?? ()
+    n > 0
+}
+
+fn first_line(s: str) -> str {
+    let lines = s.lines()
+    if lines.len() > 0 { lines[0].clone() } else { "" }
+}
+
+pub fn ask_text(ask: Ask) -> str {
+    let out = "\n? ${ask.id}: ${clean(ask.title)}\n"
+    if ask.detail != "" { out.push("  ${clean(ask.detail)}\n") }
+    for q in ask.questions {
+        out.push("  ${clean(q.text)}\n")
+        for i in 0..q.options.len() { out.push("  ${i + 1}) ${clean(q.options[i])}\n") }
+    }
+    out.push(if ask.kind == .Permission { "  y = allow once, n = decline\n" } else { "  Type a number or your answer.\n" })
+    out
+}
+
+fn say(h: Host, text: str) needs { Os } {
+    append(job_file(h.job.id, "transcript.txt"), text)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+fn show_status(h: Host) needs { Os } {
+    if !std.sys.Stdio.is_tty(1) { return }
+    let word = match h.state.status {
+        .Starting | .Working => "working", .Blocked => "blocked", .Done => "done", _ => "error",
+    }
+    let bytes = std.bytes.of_str(rexy.rex.status_escape(word))
+    std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}

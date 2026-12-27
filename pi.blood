@@ -1,0 +1,76 @@
+/// Pi's RPC mode (`pi --mode rpc`), run against 1.5.2.
+namespace rexy
+
+fn pi_args(a: Agent) -> Vec<str> {
+    let id = if a.resume != "" { a.resume.clone() } else { a.session.clone() }
+    let out: Vec<str> = ["--mode", "rpc", "--session-id", id]
+    if a.model != "" { out.push("--model"); out.push(a.model.clone()) }
+    if a.effort != "" { out.push("--thinking"); out.push(a.effort.clone()) }
+    out
+}
+
+fn pi_feed(mut a: Agent, v: std.json.Value) -> Step {
+    let kind = rexy.js.text(v, "type")
+    if kind == "response" { return pi_response(mut a, v) }
+    if kind == "extension_ui_request" { return pi_dialog(mut a, v) }
+    if !a.active { return Step.none() }
+    if kind == "tool_execution_start" {
+        return Step.event(.Tool { title: claude_title(rexy.js.text(v, "toolName"), rexy.js.at(v, "args")) })
+    }
+    if kind == "message_end" && rexy.js.text(v, "message.role") == "assistant" {
+        let out = Step.none()
+        for part in rexy.js.list(v, "message.content") {
+            if rexy.js.text(part, "type") == "text" { out.events.push(.Message { text: rexy.js.text(part, "text") }) }
+        }
+        // Kept until the agent settles: Pi may retry a failed message by itself.
+        let why = rexy.js.text(v, "message.stopReason")
+        a.text = if why == "error" || why == "aborted" { "$why: ${rexy.js.text(v, "message.errorMessage")}" } else { "" }
+        return out
+    }
+    // Pi can retry or compact after this event, so ask whether it is really idle.
+    if kind == "agent_end" { return Step.line("{\"id\":\"settled\",\"type\":\"get_state\"}") }
+    Step.none()
+}
+
+fn pi_response(mut a: Agent, v: std.json.Value) -> Step {
+    let id = rexy.js.text(v, "id")
+    if !rexy.js.flag(v, "success") {
+        let why = rexy.js.text(v, "error")
+        if id == "prompt" { return a.ended(.Failed, why) }
+        if id == "hello" { return broken("Pi did not start: $why") }
+        return Step.none()
+    }
+    if id == "hello" && !a.ready {
+        a.session = rexy.js.text(v, "data.sessionId")
+        let model = rexy.js.text(v, "data.model.id")
+        if model == "" { return broken("Pi has no model available. Run pi auth.") }
+        a.used = "${rexy.js.text(v, "data.model.provider")}/$model"
+        return a.became_ready()
+    }
+    if id == "settled" && a.active && !rexy.js.flag(v, "data.isStreaming") && !rexy.js.flag(v, "data.isCompacting") {
+        let why = std.mem.take(mut a.text)
+        return if why == "" { a.ended(.Completed, "") } else { a.ended(.Failed, why) }
+    }
+    Step.none()
+}
+
+/// Dialogs from Pi extensions. Status lines and widgets are cosmetic and ignored.
+fn pi_dialog(mut a: Agent, v: std.json.Value) -> Step {
+    let method = rexy.js.text(v, "method")
+    if method != "select" && method != "confirm" && method != "input" && method != "editor" { return Step.none() }
+    let title = rexy.js.text(v, "title")
+    let message = rexy.js.text(v, "message")
+    let native = rexy.js.raw(v, "id")
+    if method == "confirm" { return a.ask(.Permission, title, message, [], native, method, "null") }
+    let questions: Vec<Question> = [Question { id: "value", text: "$title $message", options: options_of(rexy.js.list(v, "options"), "label") }]
+    a.ask(.Question, "Pi needs input", "", questions, native, method, "null")
+}
+
+fn pi_decide(ask: Ask, d: Decision) -> Step {
+    let body = match d {
+        .Approve => "\"confirmed\":true",
+        .Deny => if ask.kind == .Permission { "\"confirmed\":false" } else { "\"cancelled\":true" },
+        .Answer { values } => if values.len() > 0 { "\"value\":${rexy.js.q(values[0])}" } else { "\"cancelled\":true" },
+    }
+    Step.line("{\"type\":\"extension_ui_response\",\"id\":${ask.native},$body}")
+}

@@ -1,0 +1,89 @@
+/// Git worktrees for workers and people.
+namespace rexy.git
+
+/// `common` is the git directory that all worktrees of a repository share.
+pub struct Repo { top: str, main: str, common: str }
+
+fn git(dir: str, args: Vec<str>) -> rexy.Ran needs { std.sys.Process } {
+    let argv: Vec<str> = ["git", "-C", dir.clone()]
+    for a in args { argv.push(a.clone()) }
+    rexy.run(argv, "", 60)
+}
+
+/// The checkout holding `dir`, and the main checkout its worktrees hang off.
+pub fn repo(dir: str) -> Option<Repo> needs { std.sys.Process } {
+    let top = git(dir, ["rev-parse", "--show-toplevel"])
+    let common = git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if top.code != 0 || common.code != 0 { return .None }
+    let shared = common.out.trim().clone()
+    let main = if shared.ends_with("/.git") { std.path.parent(shared) ?? "" } else { top.out.trim().clone() }
+    .Some(Repo { top: top.out.trim().clone(), main, common: shared })
+}
+
+pub fn head(dir: str) -> str needs { std.sys.Process } { git(dir, ["rev-parse", "HEAD"]).out.trim().clone() }
+
+pub fn dirty(dir: str) -> bool needs { std.sys.Process } {
+    let r = git(dir, ["status", "--porcelain"])
+    r.code != 0 || r.out.trim() != ""
+}
+
+pub fn folder(repo: Repo, name: str) -> str needs { std.sys.Env } {
+    let project = repo.main.split("/")
+    std.path.join(std.path.join(std.path.join(rexy.state_root(), "worktrees"), project[project.len() - 1]), name.replace("/", "--"))
+}
+
+/// A branch name also becomes a folder name and a git argument.
+pub fn valid_branch(name: str) -> bool {
+    for part in name.split("/") { if !rexy.valid_name(part) || part.contains("..") || part.ends_with(".lock") { return false } }
+    true
+}
+
+/// Two repositories with the same folder name share a parent folder for their worktrees.
+fn owns(mine: Repo, path: str) -> bool needs { std.sys.Process } {
+    if repo(path) is .Some(r) { r.common == mine.common } else { false }
+}
+
+fn on_branch(path: str, name: str) -> bool needs { std.sys.Process } { git(path, ["branch", "--show-current"]).out.trim() == name }
+
+/// Opens the worktree for branch `name`, creating the branch from `from` when it is new.
+pub fn create(repo: Repo, name: str, from: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { rexy.Oops } {
+    if !valid_branch(name) { fail rexy.Oops { text: "Invalid worktree name ${rexy.js.q(name)}" } }
+    let path = folder(repo, name)
+    if rexy.exists(path) {
+        if owns(repo, path) && on_branch(path, name) { return path }
+        fail rexy.Oops { text: "$path exists but is not a worktree for $name of ${repo.main}" }
+    }
+    rexy.make_dir(std.path.parent(path) ?? "/")?
+    let known = git(repo.main, ["show-ref", "--verify", "--quiet", "refs/heads/$name"]).code == 0
+    let r = if known { git(repo.top, ["worktree", "add", path.clone(), name.clone()]) } else { git(repo.top, ["worktree", "add", "-b", name.clone(), path.clone(), from.clone()]) }
+    if r.code != 0 { fail rexy.Oops { text: "git worktree add failed: ${r.err}" } }
+    path
+}
+
+/// Why this worktree must stay, or empty when nothing would be lost. `base` is where its branch began.
+pub fn keeps(repo: Repo, path: str, name: str) -> str needs { std.sys.Process } {
+    if dirty(path) { return "it has uncommitted changes" }
+    if !on_branch(path, name) { return "it is not on its branch $name, so commits could be lost" }
+    if git(repo.main, ["merge-base", "--is-ancestor", "refs/heads/$name", "HEAD"]).code != 0 {
+        return "branch $name is not merged into the main checkout"
+    }
+    ""
+}
+
+pub fn remove(repo: Repo, name: str, force: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { rexy.Oops } {
+    if !valid_branch(name) { fail rexy.Oops { text: "Invalid worktree name ${rexy.js.q(name)}" } }
+    let path = folder(repo, name)
+    if !rexy.exists(path) { fail rexy.Oops { text: "No worktree for $name" } }
+    if !owns(repo, path) { fail rexy.Oops { text: "$path does not belong to ${repo.main}" } }
+    if !force {
+        let why = keeps(repo, path, name)
+        if why != "" { fail rexy.Oops { text: "Kept $path: $why. Use --force to throw it away." } }
+    }
+    let args: Vec<str> = ["worktree", "remove"]
+    if force { args.push("--force") }
+    args.push(path.clone())
+    let r = git(repo.main, args)
+    if r.code != 0 { fail rexy.Oops { text: "git worktree remove failed: ${r.err}" } }
+    let b = git(repo.main, ["branch", if force { "-D" } else { "-d" }, "--", name.clone()])
+    if b.code != 0 { fail rexy.Oops { text: "Removed $path, but kept its branch: ${b.err}" } }
+}

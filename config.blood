@@ -1,0 +1,128 @@
+/// Saved workers and playbooks.
+namespace rexy
+
+@derive(std.Json, Eq, Show)
+pub struct Worker {
+    name: str
+    /// Which CLI it is: claude, codex, opencode or pi.
+    base: str
+    command: str = ""
+    model: str = ""
+    effort: str = ""
+    approvals: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Config { workers: Vec<Worker> = Vec.new() }
+
+pub fn kind_of(name: str) -> Option<Kind> {
+    match name { "claude" => .Some(.Claude), "codex" => .Some(.Codex), "opencode" => .Some(.Opencode), "pi" => .Some(.Pi), _ => .None }
+}
+
+fn blank(name: str) -> Worker {
+    Worker { name: name.clone(), base: if kind_of(name) is .Some { name.clone() } else { "" }, command: "", model: "", effort: "", approvals: "" }
+}
+
+fn config_file() -> str needs { std.sys.Env } { std.path.join(config_root(), "config.json") }
+
+pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { Oops } {
+    let text = slurp(config_file())
+    if text.trim() == "" { return Config { workers: [] } }
+    std.json.decode<Config>(text) catch { _ => fail Oops { text: "${config_file()} is not a valid config" } }
+}
+
+pub fn Config.find(c: Config, name: str) -> Option<Worker> {
+    for w in c.workers { if w.name == name { return .Some(w.clone()) } }
+    if kind_of(name) is .Some { .Some(blank(name)) } else { .None }
+}
+
+/// All workers: the four built-in ones, then saved ones.
+pub fn Config.all(c: Config) -> Vec<Worker> {
+    let out: Vec<Worker> = []
+    for name in ["claude", "codex", "opencode", "pi"] { if c.find(name) is .Some(w) { out.push(w.clone()) } }
+    for w in c.workers { if kind_of(w.name) is .None { out.push(w.clone()) } }
+    out
+}
+
+/// Sets `WORKER.FIELD`; an empty value clears it.
+pub fn Config.set(mut c: Config, key: str, value: str) fails { Oops } {
+    let parts = key.split(".")
+    if parts.len() != 2 { fail Oops { text: "Use WORKER.FIELD, such as claude.model" } }
+    let name = parts[0].clone()
+    let field = parts[1].clone()
+    if !valid_name(name) { fail Oops { text: "Invalid worker name ${rexy.js.q(name)}" } }
+    let w = c.find(name) ?? blank(name)
+    if field == "use" {
+        if kind_of(value) is .None { fail Oops { text: "use must be claude, codex, opencode or pi" } }
+        if kind_of(name) is .Some && value != name { fail Oops { text: "$name is built in; pick another name" } }
+        w.base = value.clone()
+    } else if field == "command" { w.command = value.clone() }
+    else if field == "model" { w.model = value.clone() }
+    else if field == "effort" { w.effort = value.clone() }
+    else if field == "approvals" {
+        if value != "" && value != "auto" && value != "ask" { fail Oops { text: "approvals must be auto or ask" } }
+        w.approvals = value.clone()
+    } else { fail Oops { text: "Unknown field $field. Use use, command, model, effort or approvals" } }
+    if w.base == "" { fail Oops { text: "Unknown worker $name. First run: rexy config set $name.use claude" } }
+    c.workers.retain { x => x.name != name }
+    c.workers.push(w)
+}
+
+pub fn save_config(c: Config) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Oops } {
+    make_dir(config_root())?
+    save(config_file(), std.json.encode_pretty(c))?
+}
+
+/// The program a worker runs, as an absolute path.
+pub fn program(w: Worker) -> str needs { std.sys.Fs, std.sys.Env } fails { Oops } {
+    let want = if w.command != "" { w.command.clone() } else { w.base.clone() }
+    if want.starts_with("/") {
+        if exists(want) { return want }
+        fail Oops { text: "${w.name}: $want does not exist" }
+    }
+    std.sys.which(want, .BinaryOnly) ?? { fail Oops { text: "${w.name}: $want is not installed" } }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Playbook { name: str, description: str, repo: str, here: bool, path: str }
+
+/// One `key: value` from a Markdown file's front matter, empty when absent.
+pub fn front(text: str, key: str) -> str {
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0].trim() != "---" { return "" }
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line == "---" { return "" }
+        if line.starts_with("$key:") { return line[key.len() + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// Playbooks are Markdown files that the calling agent reads. rexy only finds the right one: a
+/// playbook tied to this repository wins over a global one with the same name.
+pub fn playbooks(dir: str) -> Vec<Playbook> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = std.path.join(config_root(), "playbooks")
+    let repo = if rexy.git.repo(dir) is .Some(r) { r.main.clone() } else { dir.clone() }
+    let out: Vec<Playbook> = []
+    for file in names(root) {
+        if !file.ends_with(".md") { continue }
+        let path = std.path.join(root, file)
+        let text = slurp(path)
+        let named = front(text, "name")
+        let tied = front(text, "repo").replace("~", env("HOME"))
+        out.push(Playbook {
+            name: if named != "" { named } else { file[0..file.len() - 3].clone() },
+            description: front(text, "description"), here: tied == "" || tied == repo, repo: tied, path,
+        })
+    }
+    out
+}
+
+pub fn pick_playbook(all: Vec<Playbook>, name: str) -> Option<Playbook> {
+    let found: Option<Playbook> = .None
+    for p in all {
+        if !p.here || p.name.lower() != name.lower() { continue }
+        if found is .None || p.repo != "" { found = .Some(p.clone()) }
+    }
+    found
+}

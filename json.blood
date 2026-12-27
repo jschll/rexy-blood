@@ -1,0 +1,54 @@
+/// Lenient reads from provider JSON. A missing or mistyped field reads as empty, because
+/// providers add and drop fields between releases.
+namespace rexy.js
+
+pub fn parse(text: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(text) ?? std.json.Value.Null
+}
+
+/// The value at a dotted path, or `Null`. An empty path is the value itself.
+pub fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let cur = v.clone()
+    if path == "" { return cur }
+    for key in path.split(".") {
+        cur = cur.get(key) ?? std.json.Value.Null
+    }
+    cur
+}
+
+pub fn text(v: std.json.Value, path: str) -> str {
+    match at(v, path) {
+        std.json.Value.Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+pub fn flag(v: std.json.Value, path: str) -> bool {
+    match at(v, path) {
+        std.json.Value.Bool { value } => value,
+        _ => false,
+    }
+}
+
+pub fn has(v: std.json.Value, path: str) -> bool {
+    !(at(v, path) is std.json.Value.Null)
+}
+
+pub fn list(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = at(v, path)
+    if !(found is std.json.Value.List) { return out }
+    let i: u64 = 0
+    while true {
+        let item = found.at(i) ?? { return out }
+        out.push(item)
+        i += 1
+    }
+    out
+}
+
+/// The value written back as JSON, `null` when absent.
+pub fn raw(v: std.json.Value, path: str) -> str { std.json.encode(at(v, path)) }
+
+/// `s` as a JSON string literal.
+pub fn q(s: str) -> str { std.json.encode(s.clone()) }

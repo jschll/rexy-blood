@@ -1,0 +1,122 @@
+/// Records shared by the CLI and the host. The CLI alone writes `job.json`, the host alone writes
+/// `state.json`, so neither needs a lock on the other's file.
+namespace rexy
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Kind { Claude, Codex, Opencode, Pi }
+
+@derive(std.Json, Eq, Show)
+pub struct Job {
+    id: str
+    worker: str
+    kind: Kind
+    command: str
+    dir: str
+    label: str
+    /// Empty means the worker's own default.
+    model: str
+    effort: str
+    /// `auto` or `ask`.
+    approvals: str
+    trust_hooks: bool
+    parent: str
+    block: str
+    created_ms: i64
+    /// Counts host starts. A resumed job continues the recorded provider session.
+    epoch: u64
+    repo: str = ""
+    worktree: str = ""
+    branch: str = ""
+    base: str = ""
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Status { Starting, Working, Blocked, Done, Failed, Limited, Interrupted, Cancelled }
+
+@derive(std.Json, Eq, Show)
+pub struct Question { id: str, text: str, options: Vec<str> }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum AskKind { Permission, Question }
+
+/// Something only a person may decide. `native` and `payload` are the provider's own JSON.
+@derive(std.Json, Eq, Show)
+pub struct Ask {
+    id: str
+    kind: AskKind
+    title: str
+    detail: str
+    questions: Vec<Question>
+    native: str
+    method: str
+    payload: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct State {
+    status: Status = .Starting
+    detail: str = ""
+    session: str = ""
+    model: str = ""
+    account: str = ""
+    turn: u64 = 0
+    /// Set just before input is handed to the provider. After a crash it tells "never sent" from
+    /// "maybe sent", so the original task is never sent twice.
+    dispatched: bool = false
+    asks: Vec<Ask> = Vec.new()
+    /// Follow-up messages waiting for the current turn to end. Saved, so a crash does not lose them.
+    queue: Vec<str> = Vec.new()
+    updated_ms: i64 = 0
+}
+
+pub fn State.fresh() -> State {
+    State { status: .Starting, detail: "", session: "", model: "", account: "", turn: 0, dispatched: false, asks: [], queue: [], updated_ms: 0 }
+}
+
+pub enum Decision { Approve, Deny, Answer { values: Vec<str> } }
+
+@derive(Copy, Eq, Show)
+pub enum End { Completed, Interrupted, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum Fault { SignIn, UsageLimit, Model, Provider }
+
+@derive(Eq, Show)
+pub enum Event {
+    Ready { session: str, model: str, account: str }
+    Model { name: str }
+    Message { text: str }
+    Tool { title: str }
+    Asked { ask: Ask }
+    Withdrawn { native: str }
+    Ended { how: End, fault: Fault, text: str }
+    /// The session cannot continue.
+    Broken { fault: Fault, text: str }
+    Notice { text: str }
+    /// The running turn did not take this answer. It must go out as a message of its own.
+    Undelivered { text: str }
+}
+
+/// What a protocol wants done after one input: lines for the provider, events for the host.
+@derive(Eq, Show)
+pub struct Step { send: Vec<str>, events: Vec<Event> }
+
+pub fn Step.none() -> Step { Step { send: [], events: [] } }
+pub fn Step.line(text: str) -> Step { Step { send: [text.clone()], events: [] } }
+pub fn Step.event(move e: Event) -> Step {
+    let events: Vec<Event> = []
+    events.push(move e)
+    Step { send: [], events }
+}
+
+pub fn fault_of(text: str) -> Fault {
+    let t = text.lower()
+    if t.contains("usage limit") || t.contains("rate limit") || t.contains("hit your limit") || t.contains("usage_limit") || t.contains("quota") { return .UsageLimit }
+    if t.contains("not signed in") || t.contains("logged out") || t.contains("unauthorized") || t.contains("/login") || t.contains("authentication") || t.contains("api key") { return .SignIn }
+    if t.contains("model") && (t.contains("not found") || t.contains("not exist") || t.contains("unavailable") || t.contains("not supported") || t.contains("unknown")) { return .Model }
+    .Provider
+}
+
+pub fn fault_name(f: Fault) -> str {
+    match f { .SignIn => "sign_in", .UsageLimit => "usage_limit", .Model => "model_unavailable", .Provider => "provider" }
+}

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""A stand-in for the rex CLI. A block is a folder in $FAKE_DIR/blocks, its program runs on a real
+PTY, and closing it hangs the program up, as Rex does. Answers have the shape of rex 1.1."""
+import fcntl, json, os, pty, select, shutil, signal, sys, termios, time
+
+ROOT = os.environ["FAKE_DIR"]
+BLOCKS = os.path.join(ROOT, "blocks")
+
+
+def folder(block):
+    return os.path.join(BLOCKS, block.replace(":", "_"))
+
+
+def missing(block):
+    print(f'Error: block target "{block}" not found', file=sys.stderr)
+    return 3
+
+
+def supervise(block, cwd, argv):
+    """Runs argv on a PTY until it ends or the block is closed. Input comes from the `keys` file."""
+    here = folder(block)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        os.environ["REX_BLOCK"] = block
+        os.execvp(argv[0], argv)
+    with open(os.path.join(here, "pid"), "w") as f:
+        f.write(str(pid))
+    keys = os.open(os.path.join(here, "keys"), os.O_RDONLY | os.O_CREAT, 0o600)
+    with open(os.path.join(ROOT, block.replace(":", "_") + ".screen"), "ab", buffering=0) as screen:
+        while os.path.isdir(here):
+            typed = os.read(keys, 4096)
+            if typed:
+                os.write(fd, typed)
+            if select.select([fd], [], [], 0.05)[0]:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                screen.write(data)
+    os.close(fd)  # Hangs up the terminal: the kernel sends SIGHUP to the foreground group.
+    shutil.rmtree(here, ignore_errors=True)
+    os.waitpid(pid, 0)
+
+
+def split(args):
+    if os.path.exists(os.path.join(ROOT, "split-fails")):
+        print("Error: no room", file=sys.stderr)
+        return 1
+    cut = args.index("--")
+    flags, argv = args[:cut], args[cut + 1:]
+    anchor = flags[flags.index("-b") + 1]
+    if not os.path.isdir(folder(anchor)):
+        return missing(anchor)
+    cwd = flags[flags.index("--cwd") + 1]
+    block = f"block:{os.getpid()}-{time.time_ns()}"
+    os.makedirs(folder(block))
+    with open(os.path.join(ROOT, "splits.jsonl"), "a") as f:
+        f.write(json.dumps({"block": block, "flags": flags, "argv": argv}) + "\n")
+    if os.fork() == 0:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for n in (0, 1, 2):
+            os.dup2(null, n)
+        supervise(block, cwd, argv)
+        os._exit(0)
+    if os.path.exists(os.path.join(ROOT, "split-late")):
+        time.sleep(1)
+        print("Error: timeout", file=sys.stderr)
+        return 1
+    print(json.dumps({"block_ids": [block]}))
+    return 0
+
+
+def main(args):
+    if args[:1] == ["version"]:
+        print(json.dumps({"rex_version": "fake"}))
+        return 0
+    if args[:1] == ["split"]:
+        return split(args[1:])
+    block = args[-1]
+    if args[2:4] == ["block", "inspect"]:
+        if not os.path.isdir(folder(block)):
+            return missing(block)
+        print(json.dumps({"session_id": "session:1", "block": {"block_id": block}}))
+        return 0
+    if args[2:4] == ["block", "close"]:
+        if os.path.exists(os.path.join(ROOT, "close-fails")):
+            return 1
+        if not os.path.isdir(folder(block)):
+            return missing(block)
+        shutil.rmtree(folder(block))
+        return 0
+    print(f"fake rex: unexpected {args}", file=sys.stderr)
+    return 2
+
+
+sys.exit(main(sys.argv[1:]))

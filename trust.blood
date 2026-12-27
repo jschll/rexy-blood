@@ -1,0 +1,92 @@
+/// Folder trust and project hooks. A worker skips its CLI's trust dialog, so rexy checks the same
+/// saved decision first and refuses project code that nobody approved.
+namespace rexy.trust
+
+/// `dir` and each folder above it, up to and including `top`.
+pub fn up_to(dir: str, top: str) -> Vec<str> {
+    let out: Vec<str> = [dir.clone()]
+    let cur = dir.clone()
+    while cur != top && cur.starts_with(top) && cur != "/" {
+        cur = std.path.parent(cur) ?? { return out }
+        out.push(cur.clone())
+    }
+    out
+}
+
+/// Whether Codex's config marks `dir` as trusted. Only the form Codex writes itself is read.
+pub fn codex_trusts(config: str, dir: str) -> bool {
+    let inside = false
+    for line in config.lines() {
+        let t = line.trim()
+        if t.starts_with("[") { inside = t == "[projects.${rexy.js.q(dir)}]" }
+        else if inside && t.replace(" ", "") == "trust_level=\"trusted\"" { return true }
+    }
+    false
+}
+
+pub fn claude_trusts(state: std.json.Value, dir: str) -> bool {
+    let project = rexy.js.at(state, "projects").get(dir) ?? { return false }
+    rexy.js.flag(project, "hasTrustDialogAccepted")
+}
+
+pub fn folder(kind: rexy.Kind, dir: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let keys: Vec<str> = [dir.clone()]
+    if rexy.git.repo(dir) is .Some(repo) {
+        for k in up_to(dir, repo.top) { keys.push(k.clone()) }
+        keys.push(repo.main.clone())
+    }
+    match kind {
+        .Claude => {
+            let own = rexy.env("CLAUDE_CONFIG_DIR")
+            let state = rexy.js.parse(rexy.slurp(std.path.join(if own != "" { own } else { rexy.env("HOME") }, ".claude.json")))
+            for k in keys { if claude_trusts(state, k) { return true } }
+            false
+        },
+        .Codex => {
+            let config = rexy.slurp(std.path.join(codex_home(), "config.toml"))
+            for k in keys { if codex_trusts(config, k) { return true } }
+            false
+        },
+        // Both keep project code switched off unless --trust-hooks is given, so there is no dialog to skip.
+        .Opencode | .Pi => true,
+    }
+}
+
+fn codex_home() -> str needs { std.sys.Env } {
+    let own = rexy.env("CODEX_HOME")
+    if own != "" { own } else { std.path.join(rexy.env("HOME"), ".codex") }
+}
+
+/// The first project file that would run code, or empty.
+pub fn hooks(kind: rexy.Kind, dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dirs: Vec<str> = [dir.clone()]
+    if rexy.git.repo(dir) is .Some(repo) {
+        for k in up_to(dir, repo.top) { dirs.push(k.clone()) }
+        dirs.push(repo.main.clone())
+    }
+    let home = rexy.env("HOME")
+    for d in dirs {
+        if kind == .Claude && d != home {
+            for name in [".claude/settings.json", ".claude/settings.local.json"] {
+                let path = std.path.join(d, name)
+                let text = rexy.slurp(path)
+                if text.trim() != "" && has_claude_hooks(text) { return path }
+            }
+        }
+        if kind == .Codex && std.path.join(d, ".codex") != codex_home() {
+            let list = std.path.join(d, ".codex/hooks.json")
+            if rexy.exists(list) { return list }
+            let config = std.path.join(d, ".codex/config.toml")
+            if rexy.slurp(config).contains("hooks") { return config }
+        }
+    }
+    ""
+}
+
+/// Unreadable settings count as hooks: what cannot be checked is not approved.
+pub fn has_claude_hooks(text: str) -> bool {
+    let v = rexy.js.parse(text)
+    if !(v is std.json.Value.Object) { return true }
+    let hooks = rexy.js.raw(v, "hooks")
+    hooks != "null" && hooks != "{}"
+}

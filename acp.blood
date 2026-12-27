@@ -1,0 +1,105 @@
+/// OpenCode over the Agent Client Protocol (`opencode acp`), run against 1.19.6 and 2.6.7.
+namespace rexy
+
+fn acp_prompt(mut a: Agent, input: str) -> Step {
+    Step.line(a.call("session/prompt", "{\"sessionId\":${rexy.js.q(a.session)},\"prompt\":[{\"type\":\"text\",\"text\":${rexy.js.q(input)}}]}"))
+}
+
+fn acp_feed(mut a: Agent, v: std.json.Value) -> Step {
+    let method = rexy.js.text(v, "method")
+    if method != "" && rexy.js.has(v, "id") { return acp_request(mut a, method, v) }
+    if method == "session/update" { return acp_update(mut a, v) }
+    if method != "" { return Step.none() }
+    let asked = a.waiting.remove(rexy.js.raw(v, "id")) ?? ""
+    if rexy.js.has(v, "error") {
+        let why = "${rexy.js.text(v, "error.message")} ${rexy.js.text(v, "error.data.message")}"
+        if asked == "session/prompt" { return a.ended(.Failed, why) }
+        return broken("OpenCode $asked failed: $why")
+    }
+    if asked == "initialize" {
+        if a.resume == "" { return Step.line(a.call("session/new", "{\"cwd\":${rexy.js.q(a.dir)},\"mcpServers\":[]}")) }
+        if !rexy.js.flag(v, "result.agentCapabilities.loadSession") { return broken("OpenCode cannot resume sessions.") }
+        a.session = a.resume.clone()
+        return Step.line(a.call("session/load", "{\"sessionId\":${rexy.js.q(a.resume)},\"cwd\":${rexy.js.q(a.dir)},\"mcpServers\":[]}"))
+    }
+    if asked == "session/new" || asked == "session/load" {
+        if asked == "session/new" { a.session = rexy.js.text(v, "result.sessionId") }
+        return acp_configure(mut a, v)
+    }
+    if asked == "session/set_config_option" { return acp_configure(mut a, v) }
+    if asked == "session/prompt" {
+        let why = rexy.js.text(v, "result.stopReason")
+        let last = acp_flush(mut a)
+        let end = if why == "end_turn" { a.ended(.Completed, "") } else if why == "cancelled" { a.ended(.Interrupted, "cancelled") } else { a.ended(.Failed, "OpenCode stopped the turn: $why") }
+        for e in move end.events { last.events.push(move e) }
+        return last
+    }
+    Step.none()
+}
+
+/// Sets the model, then the effort, one reply at a time. A value the agent does not offer is an error,
+/// never a silent fallback to its default.
+fn acp_configure(mut a: Agent, v: std.json.Value) -> Step {
+    for option in rexy.js.list(v, "result.configOptions") {
+        let category = rexy.js.text(option, "category")
+        let current = rexy.js.text(option, "currentValue")
+        let want = if category == "model" { a.model.clone() } else if category == "thought_level" { a.effort.clone() } else { "" }
+        if category == "model" { a.used = current.clone() }
+        if want == "" || want == current { continue }
+        if !rexy.js.raw(option, "options").contains(rexy.js.q(want)) { return broken("OpenCode model option $want is unavailable") }
+        return Step.line(a.call("session/set_config_option", "{\"sessionId\":${rexy.js.q(a.session)},\"configId\":${rexy.js.raw(option, "id")},\"value\":${rexy.js.q(want)}}"))
+    }
+    if a.model != "" && a.used != a.model { return broken("OpenCode model ${a.model} is unavailable") }
+    a.became_ready()
+}
+
+fn acp_flush(mut a: Agent) -> Step {
+    let said = std.mem.take(mut a.text)
+    if said == "" { Step.none() } else { Step.event(.Message { text: said }) }
+}
+
+fn acp_update(mut a: Agent, v: std.json.Value) -> Step {
+    if !a.active || rexy.js.text(v, "params.sessionId") != a.session { return Step.none() }
+    let u = rexy.js.at(v, "params.update")
+    let kind = rexy.js.text(u, "sessionUpdate")
+    if kind == "agent_message_chunk" {
+        a.text.push(rexy.js.text(u, "content.text"))
+        return Step.none()
+    }
+    if kind == "tool_call" {
+        let out = acp_flush(mut a)
+        out.events.push(.Tool { title: rexy.js.text(u, "title") })
+        return out
+    }
+    Step.none()
+}
+
+fn acp_request(mut a: Agent, method: str, v: std.json.Value) -> Step {
+    let native = rexy.js.raw(v, "id")
+    if method != "session/request_permission" {
+        return Step.line("{\"jsonrpc\":\"2.0\",\"id\":$native,\"error\":{\"code\":-32601,\"message\":\"Method not supported by rexy\"}}")
+    }
+    let options = rexy.js.at(v, "params.options")
+    let paths = options_of(rexy.js.list(v, "params.toolCall.locations"), "path")
+    // The report itself must be among the places. 1.x also lists its folder, because that lies outside
+    // the project. `rawInput` comes from the model, so it can only narrow what is allowed.
+    let own = paths.contains(a.report())
+    let file = rexy.js.text(v, "params.toolCall.rawInput.filepath")
+    for path in paths { if path != a.report() && !(path == a.work && file == a.report()) { own = false } }
+    if own { return acp_choose(native, options, "allow_once") }
+    let detail = rexy.js.raw(v, "params.toolCall.rawInput")
+    a.ask(.Permission, rexy.js.text(v, "params.toolCall.title"), if detail == "null" { "" } else { detail }, [], native, method, std.json.encode(options))
+}
+
+fn acp_choose(native: str, options: std.json.Value, want: str) -> Step {
+    for option in rexy.js.list(options, "") {
+        if rexy.js.text(option, "kind") == want {
+            return Step.line("{\"jsonrpc\":\"2.0\",\"id\":$native,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${rexy.js.raw(option, "optionId")}}}}")
+        }
+    }
+    Step.line("{\"jsonrpc\":\"2.0\",\"id\":$native,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}")
+}
+
+fn acp_decide(ask: Ask, d: Decision) -> Step {
+    acp_choose(ask.native, rexy.js.parse(ask.payload), if d is .Approve { "allow_once" } else { "reject_once" })
+}

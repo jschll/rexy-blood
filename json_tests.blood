@@ -1,0 +1,15 @@
+namespace rexy.js.tests
+
+test "reads nested fields and tolerates missing ones" {
+    let v = rexy.js.parse("{\"a\":{\"b\":\"x\",\"n\":[1,2]},\"t\":true}")
+    assert rexy.js.text(v, "a.b") == "x"
+    assert rexy.js.text(v, "a.zz.y") == ""
+    assert rexy.js.flag(v, "t")
+    assert rexy.js.list(v, "a.n").len() == 2
+    assert rexy.js.raw(v, "a.n") == "[1,2]"
+    assert rexy.js.q("a\"b\n") == "\"a\\\"b\\n\""
+}
+
+test "bad json reads as empty" {
+    assert rexy.js.text(rexy.js.parse("{oops"), "a") == ""
+}

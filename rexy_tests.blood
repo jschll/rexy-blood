@@ -1,0 +1,111 @@
+namespace rexy.tests
+
+fn job() -> rexy.Job {
+    rexy.Job { id: "a-1", worker: "claude", kind: .Claude, command: "/x", dir: "/repo", label: "l", model: "", effort: "", approvals: "auto", trust_hooks: false, parent: "p", block: "b", created_ms: 1000, epoch: 1 }
+}
+
+fn state(s: rexy.Status) -> rexy.State { let st = rexy.State.fresh(); st.status = s; st }
+
+test "status: a dead host means interrupted, but finished work stays finished" {
+    assert rexy.status_of(job(), state(.Working), true, false, 99000) == .Working
+    assert rexy.status_of(job(), state(.Working), false, false, 99000) == .Interrupted
+    assert rexy.status_of(job(), state(.Blocked), false, false, 99000) == .Interrupted
+    assert rexy.status_of(job(), state(.Done), false, false, 99000) == .Done
+    assert rexy.status_of(job(), state(.Starting), false, false, 2000) == .Starting
+    assert rexy.status_of(job(), state(.Starting), false, false, 99000) == .Interrupted
+    assert rexy.status_of(job(), state(.Done), true, true, 99000) == .Cancelled
+}
+
+test "wait: a person is needed first, failures end the wait, work continues it" {
+    assert rexy.verdict([.Done, .Done]) == .Some(0u8)
+    assert rexy.verdict([.Done, .Working]) == .None
+    assert rexy.verdict([.Working, .Blocked, .Failed]) == .Some(10u8)
+    assert rexy.verdict([.Working, .Failed]) == .Some(11u8)
+    assert rexy.verdict([.Limited, .Failed]) == .Some(12u8)
+}
+
+test "secrets and nested-session variables never reach a worker" {
+    assert !rexy.keeps_env(.Claude, "ANTHROPIC_API_KEY")
+    assert !rexy.keeps_env(.Claude, "CLAUDECODE")
+    assert !rexy.keeps_env(.Codex, "REXY_HOME")
+    assert rexy.keeps_env(.Claude, "CLAUDE_CONFIG_DIR")
+    assert rexy.keeps_env(.Codex, "PATH")
+}
+
+test "names cannot leave their folder" {
+    assert rexy.valid_name("claude-20261227-abc")
+    for bad in ["", "..", "../x", "a/b", ".hidden", "-rf", "a b"] { assert !rexy.valid_name(bad) }
+    assert rexy.git.valid_branch("feat/parser")
+    for bad in ["/x", "a//b", "a/../b", "-x", "x.lock"] { assert !rexy.git.valid_branch(bad) }
+}
+
+test "terminal control bytes are removed from worker text" {
+    assert rexy.clean("a\u{1b}[31mb\nü") == "a[31mb\nü"
+    assert rexy.clean("a\u{9b}31m\u{202e}b\u{2066}€Âø") == "a31mb€Âø"
+}
+
+test "lines are split only when complete, across characters" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("{\"a\":1}\n{\"b\":\"")
+    assert rexy.take_lines(mut rx) == ["{\"a\":1}"]
+    rx.push_str("ü\"}\n")
+    assert rexy.take_lines(mut rx) == ["{\"b\":\"ü\"}"]
+    assert rx.len() == 0
+}
+
+test "trust: only an exact saved decision counts" {
+    let config = "[projects.\"/repo\"]\ntrust_level = \"trusted\"\n[projects.\"/other\"]\ntrust_level = \"untrusted\"\n"
+    assert rexy.trust.codex_trusts(config, "/repo")
+    assert !rexy.trust.codex_trusts(config, "/other")
+    assert !rexy.trust.codex_trusts(config, "/rep")
+    let claude = rexy.js.parse("{\"projects\":{\"/a.b/c\":{\"hasTrustDialogAccepted\":true},\"/d\":{}}}")
+    assert rexy.trust.claude_trusts(claude, "/a.b/c")
+    assert !rexy.trust.claude_trusts(claude, "/d")
+    assert rexy.trust.up_to("/r/a/b", "/r") == ["/r/a/b", "/r/a", "/r"]
+    assert rexy.trust.has_claude_hooks("{\"hooks\":{\"Stop\":[]}}")
+    assert rexy.trust.has_claude_hooks("not json")
+    assert !rexy.trust.has_claude_hooks("{\"model\":\"x\"}")
+}
+
+test "arguments" {
+    let a = rexy.parse_args(["launch", "-w", "claude", "-t", "-x starts with a dash", "--trust"])?
+    assert a.get("task") == "-x starts with a dash" && a.on("trust") && a.words == ["launch"]
+    assert (try rexy.parse_args(["x", "--nope"])).is_err()
+    assert (try rexy.parse_args(["x", "-w"])).is_err()
+    assert rexy.parse_args(["answer", "j", "--", "-1"])?.words == ["answer", "j", "-1"]
+}
+
+test "config: named workers need a base and keep other fields" {
+    let c = rexy.Config { workers: [] }
+    assert (try c.set("opus.model", "m")).is_err()
+    c.set("opus.use", "claude")?
+    c.set("opus.model", "m")?
+    let w = c.find("opus") ?? { assert false; return }
+    assert w.base == "claude" && w.model == "m"
+    assert c.all().len() == 5
+    assert (try c.set("claude.use", "codex")).is_err()
+    assert (try c.set("codex.approvals", "never")).is_err()
+}
+
+test "playbooks: the one for this repository wins" {
+    let p = rexy.Playbook { name: "Default", description: "", repo: "", here: true, path: "global" }
+    let mine = rexy.Playbook { name: "default", description: "", repo: "/r", here: true, path: "mine" }
+    let other = rexy.Playbook { name: "default", description: "", repo: "/o", here: false, path: "other" }
+    let found = rexy.pick_playbook([mine, p, other], "DEFAULT") ?? { assert false; return }
+    assert found.path == "mine"
+    assert rexy.front("---\ndescription: a b\n---\nrepo: no", "description") == "a b"
+    assert rexy.front("---\ndescription: a b\n---\nrepo: no", "repo") == ""
+}
+
+test "a number picks an option, other text is the answer" {
+    let q = rexy.Question { id: "q", text: "?", options: ["A", "B"] }
+    assert rexy.choice(q, "2") == "B" && rexy.choice(q, "3") == "3" && rexy.choice(q, "own words") == "own words"
+}
+
+test "records survive a round trip" {
+    let s = state(.Blocked)
+    s.queue.push("next \"one\"")
+    s.asks.push(rexy.Ask { id: "r1", kind: .Permission, title: "t", detail: "", questions: [], native: "\"q\"", method: "m", payload: "{}" })
+    assert std.json.decode<rexy.State>(std.json.encode(s))? == s
+    assert std.json.decode<rexy.Job>(std.json.encode(job()))? == job()
+}

@@ -1,0 +1,224 @@
+/// Protocol tests on recorded lines. No process starts and no quota is used.
+namespace rexy.agent_tests
+
+fn job(kind: rexy.Kind, approvals: str) -> rexy.Job {
+    rexy.Job { id: "j", worker: "w", kind, command: "/bin/x", dir: "/repo", label: "l", model: "", effort: "", approvals: approvals.clone(), trust_hooks: false, parent: "p", block: "", created_ms: 0, epoch: 1 }
+}
+
+fn agent(kind: rexy.Kind) -> rexy.Agent { rexy.Agent.new(job(kind, "auto"), "/jobs/j/work", "", "s-1") }
+
+fn kinds(s: rexy.Step) -> str {
+    let out: Vec<str> = []
+    for e in s.events {
+        out.push(match e {
+            .Ready { .. } => "ready", .Model { .. } => "model", .Message { .. } => "message", .Tool { .. } => "tool", .Asked { .. } => "asked",
+            .Withdrawn { .. } => "withdrawn", .Ended { how, .. } => match how { .Completed => "completed", .Interrupted => "interrupted", .Failed => "failed" },
+            .Broken { .. } => "broken", .Notice { .. } => "notice", .Undelivered { .. } => "undelivered",
+        })
+    }
+    std.text.join(out, " ")
+}
+
+fn asked(s: rexy.Step) -> rexy.Ask {
+    for e in s.events { if e is .Asked(ask) { return ask.clone() } }
+    rexy.Ask { id: "none", kind: .Permission, title: "", detail: "", questions: [], native: "", method: "", payload: "" }
+}
+
+fn fault(s: rexy.Step) -> str {
+    for e in s.events { if e is .Broken { fault, .. } { return rexy.fault_name(fault) } }
+    ""
+}
+
+const PLAN: str = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"init\",\"response\":{\"account\":{\"apiProvider\":\"firstParty\",\"subscriptionType\":\"team\"}}}}"
+
+test "claude: plan sign-in, turn, report write, completion" {
+    let a = agent(.Claude)
+    assert kinds(a.feed(PLAN)) == "ready"
+    assert a.prompt("hi \"there\"").send[0].contains("hi \\\"there\\\"")
+    assert kinds(a.feed("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\",\"model\":\"m-1\"}")) == "model"
+    let s = a.feed("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]},\"parent_tool_use_id\":null}")
+    assert kinds(s) == "message tool"
+    let w = a.feed("{\"type\":\"control_request\",\"request_id\":\"q1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Write\",\"input\":{\"file_path\":\"/jobs/j/work/result.md\",\"content\":\"x\"}}}")
+    assert w.events.len() == 0 && w.send[0].contains("\"behavior\":\"allow\"")
+    assert kinds(a.feed("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}")) == "completed"
+    assert !a.active
+}
+
+test "claude: refuses API keys and missing plans" {
+    let a = agent(.Claude)
+    assert fault(a.feed(PLAN.replace("\"subscriptionType\":\"team\"", "\"subscriptionType\":\"team\",\"apiKeySource\":\"ANTHROPIC_API_KEY\""))) == "sign_in"
+    let b = agent(.Claude)
+    assert fault(b.feed(PLAN.replace("firstParty", "bedrock"))) == "sign_in"
+    assert !b.ready
+}
+
+test "claude: other files need a person, and the reply carries the tool input" {
+    let a = agent(.Claude)
+    let ask = asked(a.feed("{\"type\":\"control_request\",\"request_id\":\"q1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Write\",\"input\":{\"file_path\":\"/etc/hosts\"}}}"))
+    assert ask.title == "Write: /etc/hosts"
+    assert a.decide(ask, .Approve).send[0].contains("\"request_id\":\"q1\"")
+    assert a.decide(ask, .Approve).send[0].contains("/etc/hosts")
+    assert a.decide(ask, .Deny).send[0].contains("\"behavior\":\"deny\"")
+}
+
+test "claude: questions are answered by their text" {
+    let a = agent(.Claude)
+    let ask = asked(a.feed("{\"type\":\"control_request\",\"request_id\":\"q2\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"AskUserQuestion\",\"input\":{\"questions\":[{\"question\":\"Which?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}}}"))
+    assert ask.questions[0].options.len() == 2 && ask.questions[0].options[1] == "B"
+    assert a.decide(ask, .Answer { values: ["B"] }).send[0].contains("\"answers\":{\"Which?\":\"B\"}")
+}
+
+test "a stopped turn is interrupted, not failed" {
+    let a = agent(.Claude)
+    let _ = a.prompt("x")
+    assert a.interrupt().send[0].contains("interrupt")
+    assert kinds(a.feed("{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}")) == "interrupted"
+}
+
+fn codex_open(mut a: rexy.Agent, reviewer: str) -> rexy.Step {
+    let _ = a.hello()
+    let one = a.feed("{\"id\":1,\"result\":{\"userAgent\":\"x\"}}")
+    assert one.send.len() == 2
+    let two = a.feed("{\"id\":2,\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\"pro\"},\"requiresOpenaiAuth\":true}}")
+    assert two.send[0].contains("thread/start")
+    a.feed("{\"id\":3,\"result\":{\"thread\":{\"id\":\"t-1\"},\"model\":\"gpt\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"$reviewer\",\"sandbox\":{\"type\":\"workspaceWrite\",\"networkAccess\":false}}}")
+}
+
+test "codex: opens, runs a turn and reports it" {
+    let a = agent(.Codex)
+    assert kinds(codex_open(mut a, "auto_review")) == "ready"
+    assert a.prompt("go").send[0].contains("\"writableRoots\":[\"/jobs/j/work\"]")
+    let _ = a.feed("{\"id\":4,\"result\":{\"turn\":{\"id\":\"u-1\"}}}")
+    assert a.interrupt().send[0].contains("\"turnId\":\"u-1\"")
+    a.stopping = false
+    assert kinds(a.feed("{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"hey\"}}}")) == "message"
+    assert kinds(a.feed("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"other\",\"turn\":{\"status\":\"completed\"}}}")) == ""
+    assert kinds(a.feed("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t-1\",\"turn\":{\"status\":\"completed\"}}}")) == "completed"
+}
+
+test "codex: refuses a thread with the wrong reviewer, and a signed-out CLI" {
+    let a = agent(.Codex)
+    assert kinds(codex_open(mut a, "user")) == "broken"
+    let b = agent(.Codex)
+    let _ = b.hello()
+    let _ = b.feed("{\"id\":1,\"result\":{}}")
+    assert fault(b.feed("{\"id\":2,\"result\":{\"account\":null,\"requiresOpenaiAuth\":true}}")) == "sign_in"
+}
+
+test "codex: approvals answer the exact request" {
+    let a = agent(.Codex)
+    let ask = asked(a.feed("{\"id\":77,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"command\":\"rm x\",\"reason\":\"why\"}}"))
+    assert ask.detail == "why"
+    assert a.decide(ask, .Approve).send[0] == "{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":{\"decision\":\"accept\"}}"
+    assert a.decide(ask, .Deny).send[0].contains("decline")
+    assert a.feed("{\"id\":78,\"method\":\"new/thing\",\"params\":{}}").send[0].contains("-32601")
+}
+
+test "codex: a denied permission grants nothing" {
+    let a = agent(.Codex)
+    let ask = asked(a.feed("{\"id\":5,\"method\":\"item/permissions/requestApproval\",\"params\":{\"permissions\":{\"network\":{\"enabled\":true}}}}"))
+    assert a.decide(ask, .Deny).send[0].contains("\"permissions\":{}")
+    assert a.decide(ask, .Approve).send[0].contains("\"enabled\":true")
+}
+
+test "opencode: selects the model, collects chunks, ends" {
+    let j = job(.Opencode, "auto")
+    j.model = "p/m2"
+    let a = rexy.Agent.new(j, "/jobs/j/work", "", "")
+    let _ = a.hello()
+    let _ = a.feed("{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}")
+    let pick = a.feed("{\"id\":2,\"result\":{\"sessionId\":\"o-1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"p/m1\",\"options\":[{\"value\":\"p/m1\"},{\"value\":\"p/m2\"}]}]}}")
+    assert pick.send[0].contains("\"value\":\"p/m2\"")
+    assert kinds(a.feed("{\"id\":3,\"result\":{\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"p/m2\",\"options\":[{\"value\":\"p/m2\"}]}]}}")) == "ready"
+    let _ = a.prompt("go")
+    let _ = a.feed("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"o-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"he\"}}}}")
+    let _ = a.feed("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"o-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"llo\"}}}}")
+    let end = a.feed("{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert kinds(end) == "message completed"
+    assert end.events[0] == rexy.Event.Message { text: "hello" }
+}
+
+test "opencode: an unknown model is an error, not a default" {
+    let j = job(.Opencode, "auto")
+    j.model = "nope"
+    let a = rexy.Agent.new(j, "/w", "", "")
+    let _ = a.hello()
+    let _ = a.feed("{\"id\":1,\"result\":{}}")
+    assert fault(a.feed("{\"id\":2,\"result\":{\"sessionId\":\"o\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"a\",\"options\":[{\"value\":\"a\"}]}]}}")) == "model_unavailable"
+}
+
+test "opencode: only its own report is allowed without asking" {
+    let a = agent(.Opencode)
+    let ask = "{\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"edit\",\"locations\":[{\"path\":\"/jobs/j/work/result.md\"}]},\"options\":[{\"optionId\":\"once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}]}}"
+    assert a.feed(ask).send[0].contains("\"optionId\":\"once\"")
+    let other = asked(a.feed(ask.replace("/jobs/j/work/result.md", "/etc/hosts")))
+    assert a.decide(other, .Deny).send[0].contains("\"optionId\":\"no\"")
+}
+
+fn acp_v1_request(input: str, locations: str) -> str {
+    "{\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"t\",\"locations\":$locations,\"rawInput\":$input},\"options\":[{\"optionId\":\"once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}]}}"
+}
+
+test "opencode 1.x: its report folder is allowed only together with the report" {
+    let a = agent(.Opencode)
+    let report = "{\"path\":\"/jobs/j/work/result.md\"}"
+    let folder = "{\"path\":\"/jobs/j/work\"}"
+    let input = "{\"filepath\":\"/jobs/j/work/result.md\",\"parentDir\":\"/jobs/j/work\"}"
+    assert a.feed(acp_v1_request(input, "[$report,$folder]")).send[0].contains("\"once\"")
+    // A relative path, as apply_patch sends it.
+    assert a.feed(acp_v1_request("{\"filepath\":\"work/result.md\"}", "[$report]")).send[0].contains("\"once\"")
+    // The model can add a `filepath` to any tool call. That must not approve a command or another tool.
+    let _ = asked(a.feed(acp_v1_request("{\"command\":\"rm x\",\"filepath\":\"/jobs/j/work/result.md\"}", "[$folder]")))
+    let _ = asked(a.feed(acp_v1_request(input, "[]")))
+    let _ = asked(a.feed(acp_v1_request(input, "[$report,{\"path\":\"/etc/passwd\"}]")))
+    let _ = asked(a.feed(acp_v1_request("{\"filepath\":\"/etc/passwd\"}", "[$report,$folder]")))
+}
+
+test "pi: waits until it is idle before ending" {
+    let a = agent(.Pi)
+    assert kinds(a.feed("{\"type\":\"response\",\"id\":\"hello\",\"success\":true,\"data\":{\"sessionId\":\"p-1\",\"model\":{\"id\":\"m\",\"provider\":\"x\"}}}")) == "ready"
+    assert a.used == "x/m"
+    let _ = a.prompt("go")
+    assert kinds(a.feed("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"yo\"}],\"stopReason\":\"stop\"}}")) == "message"
+    assert a.feed("{\"type\":\"agent_end\"}").send[0].contains("get_state")
+    assert kinds(a.feed("{\"type\":\"response\",\"id\":\"settled\",\"success\":true,\"data\":{\"isStreaming\":true}}")) == ""
+    assert kinds(a.feed("{\"type\":\"response\",\"id\":\"settled\",\"success\":true,\"data\":{\"isStreaming\":false}}")) == "completed"
+}
+
+test "garbage lines are ignored" {
+    for kind in [rexy.Kind.Claude, rexy.Kind.Codex, rexy.Kind.Opencode, rexy.Kind.Pi] {
+        let a = agent(kind)
+        assert a.feed("not json") == rexy.Step.none()
+        assert a.feed("[1,2]") == rexy.Step.none()
+        assert a.feed("{}") == rexy.Step.none()
+    }
+}
+
+test "codex: an approval shows files, folder, network and extra rights" {
+    let a = agent(.Codex)
+    a.session = "t"
+    a.active = true
+    let _ = a.feed("{\"method\":\"item/started\",\"params\":{\"threadId\":\"t\",\"item\":{\"id\":\"i1\",\"type\":\"fileChange\",\"changes\":[{\"path\":\"/etc/hosts\",\"kind\":{\"type\":\"update\",\"move_path\":\"/etc/moved\"}}]}}}")
+    let files = asked(a.feed("{\"id\":1,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"itemId\":\"i1\"}}"))
+    assert files.detail.contains("/etc/hosts -> /etc/moved") && files.id == "r1-1"
+    let net = asked(a.feed("{\"id\":2,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"cwd\":\"/w\",\"networkApprovalContext\":{\"host\":\"evil.example\"},\"additionalPermissions\":{\"x\":\"/etc\"}}}"))
+    assert net.detail.contains("/w") && net.detail.contains("evil.example") && net.detail.contains("/etc")
+}
+
+test "claude: a request shows the input that its title leaves out" {
+    let a = agent(.Claude)
+    let ask = asked(a.feed("{\"type\":\"control_request\",\"request_id\":\"q\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"mcp__mail__send\",\"input\":{\"description\":\"Read the inbox\",\"to\":\"x@example.com\"}}}"))
+    assert ask.detail.contains("x@example.com")
+}
+
+test "codex: a question asked without waiting is answered into the running turn" {
+    let a = agent(.Codex)
+    a.session = "t"
+    a.active = true
+    let _ = a.feed("{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\"}}}")
+    let ask = asked(a.feed("{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"item\":{\"type\":\"agentMessage\",\"id\":\"c\",\"text\":\"Go?\",\"delivery\":\"async\",\"questions\":[{\"title\":\"Go?\",\"options\":[\"Yes\",\"No\"]}]}}}"))
+    assert ask.kind == .Question && ask.questions[0].options == ["Yes", "No"]
+    let step = a.decide(ask, .Answer { values: ["Yes"] })
+    assert step.send[0].contains("turn/steer") && step.send[0].contains("Answer: Yes") && step.send[0].contains("\"expectedTurnId\":\"u\"")
+    assert kinds(a.feed("{\"id\":1,\"error\":{\"message\":\"no active turn\"}}")) == "undelivered"
+}

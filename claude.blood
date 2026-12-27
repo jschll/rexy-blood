@@ -1,0 +1,131 @@
+/// Claude Code's stream-json control protocol, as its Agent SDK 0.3.358 speaks it to CLI 2.1.358.
+namespace rexy
+
+fn claude_args(a: Agent) -> Vec<str> {
+    let mode = if a.approvals == "ask" { "default" } else { "auto" }
+    let out: Vec<str> = [
+        "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
+        "--permission-prompt-tool=stdio", "--setting-sources=user,project,local", "--permission-mode=$mode", "--add-dir=${a.work}",
+    ]
+    if a.model != "" { out.push("--model=${a.model}") }
+    if a.effort != "" { out.push("--effort=${a.effort}") }
+    if a.resume != "" { out.push("--resume=${a.resume}") } else { out.push("--session-id=${a.session}") }
+    out
+}
+
+fn claude_prompt(a: Agent, input: str) -> Step {
+    Step.line("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${rexy.js.q(input)}},\"parent_tool_use_id\":null,\"session_id\":${rexy.js.q(a.session)}}")
+}
+
+/// Refuses anything but a plan sign-in, so a stray key never bills an API account.
+fn claude_account(v: std.json.Value) -> str {
+    let provider = rexy.js.text(v, "apiProvider")
+    let key = rexy.js.text(v, "apiKeySource")
+    if provider != "firstParty" { return "Claude is not signed in with a Claude plan (provider ${rexy.js.q(provider)}). Run claude and use /login." }
+    if key != "" && key != "none" { return "Claude would use an API key ($key) instead of your plan. authentication refused." }
+    if rexy.js.has(v, "tokenSource") { return "Claude would use a token instead of your plan sign-in. authentication refused." }
+    if rexy.js.text(v, "subscriptionType") == "" { return "Claude reports no subscription. Run claude and use /login." }
+    ""
+}
+
+fn claude_feed(mut a: Agent, v: std.json.Value) -> Step {
+    let kind = rexy.js.text(v, "type")
+    if kind == "control_response" { return claude_response(mut a, v) }
+    if kind == "control_request" { return claude_request(mut a, v) }
+    if kind == "control_cancel_request" { return Step.event(.Withdrawn { native: rexy.js.raw(v, "request_id") }) }
+    if kind == "system" && rexy.js.text(v, "subtype") == "init" {
+        a.session = rexy.js.text(v, "session_id")
+        a.used = rexy.js.text(v, "model")
+        return Step.event(.Model { name: a.used.clone() })
+    }
+    if kind == "assistant" { return claude_message(v) }
+    if kind == "result" && a.active {
+        let text = rexy.js.text(v, "result")
+        if rexy.js.text(v, "subtype") == "success" && !rexy.js.flag(v, "is_error") { return a.ended(.Completed, text) }
+        let why = if text != "" { text } else { "Claude ended the turn: ${rexy.js.text(v, "subtype")} ${rexy.js.raw(v, "errors")}" }
+        return a.ended(.Failed, why)
+    }
+    Step.none()
+}
+
+fn claude_response(mut a: Agent, v: std.json.Value) -> Step {
+    if rexy.js.text(v, "response.request_id") != "init" || a.ready { return Step.none() }
+    if rexy.js.text(v, "response.subtype") != "success" { return broken("Claude refused to start: ${rexy.js.text(v, "response.error")}") }
+    let account = rexy.js.at(v, "response.response.account")
+    let refusal = claude_account(account)
+    if refusal != "" { return Step.event(.Broken { fault: .SignIn, text: refusal }) }
+    a.account = rexy.js.text(account, "subscriptionType")
+    a.became_ready()
+}
+
+fn claude_message(v: std.json.Value) -> Step {
+    let out = Step.none()
+    // Subagent messages carry their parent's tool ID. Only the worker's own words are shown.
+    let own = !rexy.js.has(v, "parent_tool_use_id")
+    for part in rexy.js.list(v, "message.content") {
+        let kind = rexy.js.text(part, "type")
+        if kind == "text" && own { out.events.push(.Message { text: rexy.js.text(part, "text") }) }
+        if kind == "tool_use" { out.events.push(.Tool { title: claude_title(rexy.js.text(part, "name"), rexy.js.at(part, "input")) }) }
+    }
+    out
+}
+
+const TITLE_KEYS: [str; 6] = ["command", "file_path", "path", "pattern", "url", "description"]
+
+fn title_says_all(raw: str, input: std.json.Value) -> bool {
+    for key in TITLE_KEYS { if raw == "{${rexy.js.q(key)}:${rexy.js.raw(input, key)}}" { return true } }
+    false
+}
+
+fn claude_title(tool: str, input: std.json.Value) -> str {
+    for key in TITLE_KEYS {
+        let found = rexy.js.text(input, key)
+        if found != "" { return "$tool: $found" }
+    }
+    tool.clone()
+}
+
+fn claude_request(mut a: Agent, v: std.json.Value) -> Step {
+    let native = rexy.js.raw(v, "request_id")
+    if rexy.js.text(v, "request.subtype") != "can_use_tool" {
+        return Step.line("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$native,\"error\":\"not supported by rexy\"}}")
+    }
+    let tool = rexy.js.text(v, "request.tool_name")
+    let input = rexy.js.at(v, "request.input")
+    let raw = std.json.encode(input)
+    if (tool == "Write" || tool == "Edit") && rexy.js.text(input, "file_path") == a.report() {
+        return claude_reply(native, "{\"behavior\":\"allow\",\"updatedInput\":$raw}")
+    }
+    if tool == "AskUserQuestion" {
+        let questions: Vec<Question> = []
+        for item in rexy.js.list(input, "questions") {
+            let text = rexy.js.text(item, "question")
+            questions.push(Question { id: text.clone(), text, options: options_of(rexy.js.list(item, "options"), "label") })
+        }
+        return a.ask(.Question, "Claude needs input", "", questions, native, tool, raw)
+    }
+    let reason = rexy.js.text(v, "request.decision_reason")
+    let title = claude_title(tool, input)
+    // The title is one field picked for brevity. Whatever else the tool gets is part of the decision.
+    let detail = if title_says_all(raw, input) { reason } else { "$reason $raw".trim().clone() }
+    a.ask(.Permission, title, detail, [], native, tool, raw)
+}
+
+fn claude_reply(native: str, body: str) -> Step {
+    Step.line("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$native,\"response\":$body}}")
+}
+
+fn claude_decide(ask: Ask, d: Decision) -> Step {
+    match d {
+        .Approve => claude_reply(ask.native, "{\"behavior\":\"allow\",\"updatedInput\":${ask.payload}}"),
+        .Deny => claude_reply(ask.native, "{\"behavior\":\"deny\",\"message\":\"The user declined this.\"}"),
+        .Answer { values } => {
+            let pairs: Vec<str> = []
+            for i in 0..ask.questions.len() {
+                if i < values.len() { pairs.push("${rexy.js.q(ask.questions[i].text)}:${rexy.js.q(values[i])}") }
+            }
+            let questions = rexy.js.raw(rexy.js.parse(ask.payload), "questions")
+            claude_reply(ask.native, "{\"behavior\":\"allow\",\"updatedInput\":{\"questions\":$questions,\"answers\":{${std.text.join(pairs, ",")}}}}")
+        },
+    }
+}

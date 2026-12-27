@@ -1,0 +1,38 @@
+/// Calls to the documented `rex` CLI.
+namespace rexy.rex
+
+fn call(args: Vec<str>) -> rexy.Ran needs { std.sys.Process } {
+    let argv: Vec<str> = ["rex"]
+    for a in args { argv.push(a.clone()) }
+    rexy.run(argv, "", 15)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Open, Gone, Unknown }
+
+/// Rex exits 3 for a block that no longer exists. Any other failure proves nothing.
+pub fn pane(block: str) -> Pane needs { std.sys.Process } {
+    if block == "" { return .Gone }
+    let r = call(["-s", block.clone(), "block", "inspect", "--autostart=false", "--json", "--", block.clone()])
+    if r.code == 3 { return .Gone }
+    if r.code == 0 && rexy.js.text(rexy.js.parse(r.out), "block.block_id") == block { return .Open }
+    .Unknown
+}
+
+pub fn split(anchor: str, below: bool, dir: str, label: str, command: Vec<str>) -> str needs { std.sys.Process } fails { rexy.Oops } {
+    let side = if below { "below" } else { "right" }
+    let args: Vec<str> = ["split", "-s", anchor.clone(), "-b", anchor.clone(), "--split", side, "--focus=false", "--json", "--label", label.clone(), "--cwd", dir.clone(), "--"]
+    for part in command { args.push(part.clone()) }
+    let r = call(args)
+    if r.code != 0 { fail rexy.Oops { text: "rex split failed: ${r.err}" } }
+    let ids = rexy.js.list(rexy.js.parse(r.out), "block_ids")
+    if ids.len() == 0 { fail rexy.Oops { text: "rex split returned no pane" } }
+    rexy.js.text(ids[0], "")
+}
+
+pub fn close(block: str) needs { std.sys.Process } {
+    if block != "" { let _ = call(["-s", block.clone(), "block", "close", block.clone()]) }
+}
+
+/// Rex's program status sequence, so the pane shows the worker's state.
+pub fn status_escape(state: str) -> str { "\u{1b}]7501;state=$state:app=rexy\u{1b}\\" }

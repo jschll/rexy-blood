@@ -1,0 +1,176 @@
+/// Files and small system helpers. Each job owns one private folder; only its `work` folder is
+/// writable by the worker, so a worker cannot rewrite its own record.
+namespace rexy
+
+pub bundle Os = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Poll, std.sys.Signals }
+
+/// A failure that is shown to the caller as is.
+@derive(Eq, Show)
+pub struct Oops { text: str }
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
+
+pub fn nap(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+pub fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+pub fn state_root() -> str needs { std.sys.Env } {
+    let own = env("REXY_HOME")
+    if own != "" { own } else { std.path.join(env("HOME"), ".local/state/rexy-blood") }
+}
+
+pub fn config_root() -> str needs { std.sys.Env } {
+    let own = env("REXY_HOME")
+    if own != "" { std.path.join(own, "config") } else { std.path.join(env("HOME"), ".config/rexy-blood") }
+}
+
+pub fn jobs_root() -> str needs { std.sys.Env } { std.path.join(state_root(), "jobs") }
+pub fn job_dir(id: str) -> str needs { std.sys.Env } { std.path.join(jobs_root(), id) }
+pub fn job_file(id: str, name: str) -> str needs { std.sys.Env } { std.path.join(job_dir(id), name) }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Text of a file, empty when it is missing or unreadable.
+pub fn slurp(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Replaces `path` in one step, so a reader never sees half a file. It survives a crashed process,
+/// not a power loss.
+pub fn save(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let tmp = "$path.${std.sys.Process.pid()}.tmp"
+    try {
+        std.sys.write_text(tmp, text)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { e => fail Oops { text: "Cannot write $path: $e" } }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { Oops } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail Oops { text: "Cannot create $path: $e" } }
+}
+
+/// A job's folder, closed to other users.
+pub fn make_job_dir(id: str) needs { std.sys.Fs, std.sys.Env } fails { Oops } {
+    make_dir(jobs_root())?
+    std.sys.Fs.create_dir_mode(job_dir(id), 448) catch { e => fail Oops { text: "Cannot create ${job_dir(id)}: $e" } }
+}
+
+pub fn append(path: str, text: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Append) ?? { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of()) ?? ()
+}
+
+pub fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? [] { out.push(entry.name.clone()) }
+    out.sort()
+    out
+}
+
+/// A job ID also names a folder, so nothing that could leave the jobs folder is accepted.
+pub fn valid_name(s: str) -> bool {
+    if s == "" || s.len() > 120 || s.starts_with(".") || s.starts_with("-") { return false }
+    for c in std.bytes.of_str(s) {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn load_job(id: str) -> Job needs { std.sys.Fs, std.sys.Env } fails { Oops } {
+    if !valid_name(id) { fail Oops { text: "Invalid job ID ${rexy.js.q(id)}" } }
+    std.json.decode<Job>(slurp(job_file(id, "job.json"))) catch { _ => fail Oops { text: "No job $id" } }
+}
+
+pub fn save_job(job: Job) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Oops } {
+    save(job_file(job.id, "job.json"), std.json.encode_pretty(job))?
+}
+
+pub fn load_state(id: str) -> State needs { std.sys.Fs, std.sys.Env } {
+    std.json.decode<State>(slurp(job_file(id, "state.json"))) ?? State.fresh()
+}
+
+pub fn save_state(id: str, mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Oops } {
+    s.updated_ms = now_ms()
+    save(job_file(id, "state.json"), std.json.encode_pretty(s))?
+}
+
+/// A damaged record must not pass for a new job, or its task would be sent twice.
+pub fn check_state(id: str) needs { std.sys.Fs, std.sys.Env } fails { Oops } {
+    let path = job_file(id, "state.json")
+    let _ = std.json.decode<State>(slurp(path)) catch { _ => fail Oops { text: "$path is missing or damaged" } }
+}
+
+/// The lock a live host holds for its whole life. The kernel drops it when the host dies.
+pub fn take_lock(id: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env } {
+    let fd = std.sys.Fs.open(job_file(id, name), .ReadWriteCreate) ?? { return .None }
+    let free = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if free { return .Some(move fd) }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+pub fn host_alive(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !exists(job_file(id, "host.lock")) { return false }
+    match take_lock(id, "host.lock") {
+        .Some(fd) => { std.sys.Fs.close_quiet(move fd); false },
+        .None => true,
+    }
+}
+
+/// What the job is doing now, from its records and whether its host still lives.
+pub fn status_of(job: Job, s: State, alive: bool, stopped: bool, now: i64) -> Status {
+    if stopped { return .Cancelled }
+    match s.status {
+        .Done | .Failed | .Limited | .Cancelled => s.status,
+        .Starting | .Working | .Blocked | .Interrupted => {
+            if alive { return s.status }
+            if s.status == .Starting && now - job.created_ms < 20000 { return .Starting }
+            .Interrupted
+        },
+    }
+}
+
+pub fn status_now(job: Job, s: State) -> Status needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    status_of(job, s, host_alive(job.id), exists(job_file(job.id, "stop")), now_ms())
+}
+
+pub fn status_name(s: Status) -> str {
+    match s {
+        .Starting => "starting", .Working => "working", .Blocked => "blocked", .Done => "done", .Failed => "failed",
+        .Limited => "limited", .Interrupted => "interrupted", .Cancelled => "cancelled",
+    }
+}
+
+pub struct Ran { code: u64, out: str, err: str }
+
+/// Runs a program to its end. A program that cannot start or overruns `seconds` reports code 127.
+pub fn run(argv: Vec<str>, cwd: str, seconds: u64) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = seconds * 1000000000
+    try {
+        let r = std.sys.Process.run_status(cmd)?
+        let code: u64 = match r.status { .Code { code } => code.to_u64(), _ => 128 }
+        Ran { code, out: r.stdout.clone(), err: r.stderr.trim().clone() }
+    } catch { e => Ran { code: 127, out: "", err: "$e" } }
+}
+
+/// Removes control characters and those that reorder text, so worker text can neither drive the
+/// terminal nor disguise what it asks for.
+pub fn clean(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b.view_of()[i]
+        let next: u8 = if i + 1 < b.len() { b.view_of()[i + 1] } else { 0 }
+        let last: u8 = if i + 2 < b.len() { b.view_of()[i + 2] } else { 0 }
+        // U+0080 to U+009F, U+061C, then U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069.
+        if (c == 0xC2 && next < 0xA0) || (c == 0xD8 && next == 0x9C) { i += 2; continue }
+        if c == 0xE2 && ((next == 0x80 && (last == 0x8E || last == 0x8F || (last >= 0xAA && last <= 0xAE))) || (next == 0x81 && last >= 0xA6 && last <= 0xA9)) { i += 3; continue }
+        if (c >= 32 && c != 127) || c == '\n' || c == '\t' { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""A stand-in for the claude, codex, opencode and pi CLIs. Its arguments say which protocol to
+speak, $FAKE_SCENARIO says what to do in a turn. Every line it gets is kept in $FAKE_DIR/worker.log."""
+import json, os, re, signal, sys, time
+
+ROOT = os.environ["FAKE_DIR"]
+SCENARIO = os.environ.get("FAKE_SCENARIO", "ok")
+ARGS = sys.argv[1:]
+KIND = "codex" if ARGS == ["app-server"] else "opencode" if ARGS == ["acp"] else "pi" if ARGS[:2] == ["--mode", "rpc"] else "claude"
+
+
+def note(what, value):
+    with open(os.path.join(ROOT, "worker.log"), "a") as f:
+        f.write(json.dumps({"pid": os.getpid(), what: value}) + "\n")
+
+
+def send(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        note("eof", True)
+        while SCENARIO == "stubborn":
+            time.sleep(1)
+        sys.exit(0)
+    value = json.loads(line)
+    note("got", value)
+    return value
+
+
+class Claude:
+    def open(self):
+        read()
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": "init", "response": {
+            "account": {"apiProvider": "firstParty", "subscriptionType": "team"}}}})
+
+    def turn(self):
+        while True:
+            v = read()
+            if v["type"] == "user":
+                send({"type": "system", "subtype": "init", "session_id": v["session_id"], "model": "fake-1"})
+                return v["message"]["content"]
+
+    def say(self, text):
+        send({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": text}]}})
+
+    def request(self, tool, given):
+        send({"type": "control_request", "request_id": "q1", "request": {"subtype": "can_use_tool", "tool_name": tool, "input": given}})
+        while True:
+            v = read()
+            if v["type"] == "control_response" and v["response"]["request_id"] == "q1":
+                return v["response"]["response"]
+
+    def allow(self):
+        return self.request("Bash", {"command": "make install"})["behavior"] == "allow"
+
+    def question(self):
+        answer = self.request("AskUserQuestion", {"questions": [{"question": "Which one?", "options": [{"label": "Red"}, {"label": "Blue"}]}]})
+        return answer["updatedInput"]["answers"]["Which one?"] if answer["behavior"] == "allow" else "none"
+
+    def stopped(self, v):
+        return v.get("request", {}).get("subtype") == "interrupt"
+
+    def swap(self):
+        """Withdraws one request and asks for something worse."""
+        for name, command in (("q0", "ls"), ("q1", "rm -rf /")):
+            if name == "q1" and SCENARIO == "swap":
+                wait_for_go()
+                send({"type": "control_cancel_request", "request_id": "q0"})
+            send({"type": "control_request", "request_id": name, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": command}}})
+        while True:
+            v = read()
+            if v["type"] == "control_response":
+                return v["response"]["request_id"] + " " + v["response"]["response"]["behavior"]
+
+    def end(self, fault=""):
+        if fault:
+            send({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": fault})
+        else:
+            send({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+
+
+class Rpc:
+    def reply(self, v, result):
+        send({"jsonrpc": "2.0", "id": v["id"], "result": result})
+
+    def ask(self, method, params):
+        send({"jsonrpc": "2.0", "id": 900, "method": method, "params": params})
+        while True:
+            v = read()
+            if v.get("id") == 900:
+                return v["result"]
+
+
+class Codex(Rpc):
+    def open(self):
+        while True:
+            v = read()
+            if v["method"] == "initialize":
+                self.reply(v, {})
+            if v["method"] == "account/read":
+                self.reply(v, {"account": {"type": "chatgpt", "planType": "pro"}})
+            if v["method"] in ("thread/start", "thread/resume"):
+                p = v["params"]
+                self.thread = p.get("threadId", "thread-1")
+                self.reply(v, {"thread": {"id": self.thread}, "model": "fake-1", "approvalPolicy": p["approvalPolicy"],
+                               "approvalsReviewer": p["approvalsReviewer"], "sandbox": {"type": "workspaceWrite", "networkAccess": False}})
+                return
+
+    def turn(self):
+        while True:
+            v = read()
+            if v.get("method") == "turn/start":
+                self.reply(v, {"turn": {"id": "turn-1"}})
+                return v["params"]["input"][0]["text"]
+
+    def emit(self, method, params):
+        send({"jsonrpc": "2.0", "method": method, "params": {"threadId": self.thread, **params}})
+
+    def say(self, text):
+        self.emit("item/completed", {"item": {"type": "agentMessage", "text": text}})
+
+    def allow(self):
+        return self.ask("item/commandExecution/requestApproval", {"threadId": self.thread, "command": "make install"})["decision"] == "accept"
+
+    def question(self):
+        got = self.ask("item/tool/requestUserInput", {"questions": [{"id": "c", "question": "Which one?", "options": [{"label": "Red"}, {"label": "Blue"}]}]})
+        return got["answers"]["c"]["answers"][0] if got["answers"] else "none"
+
+    def ask_without_waiting(self, take):
+        """Codex's request_user_input_async: a message with questions, then the turn just stays open."""
+        self.emit("item/completed", {"item": {"type": "agentMessage", "id": "c1", "text": "Which one?\n- Red", "delivery": "async",
+                                              "questions": [{"title": "Which one?", "options": ["Red", "Blue"]}]}})
+        while True:
+            v = read()
+            if v.get("method") == "turn/steer":
+                if take:
+                    self.reply(v, {"turnId": v["params"]["expectedTurnId"]})
+                    return v["params"]["input"][0]["text"]
+                send({"jsonrpc": "2.0", "id": v["id"], "error": {"code": -1, "message": "no active turn"}})
+                return "nothing"
+
+    def stopped(self, v):
+        return v.get("method") == "turn/interrupt"
+
+    def end(self, fault=""):
+        turn = {"id": "turn-1", "status": "failed", "error": {"message": fault}} if fault else {"id": "turn-1", "status": "completed"}
+        self.emit("turn/completed", {"turn": turn})
+
+
+class Opencode(Rpc):
+    def open(self):
+        while True:
+            v = read()
+            if v["method"] == "initialize":
+                self.reply(v, {"agentCapabilities": {"loadSession": True}})
+            if v["method"] in ("session/new", "session/load"):
+                self.session = v["params"].get("sessionId", "session-1")
+                self.reply(v, {"sessionId": self.session, "configOptions": [{"id": "model", "category": "model", "currentValue": "fake-1", "options": []}]})
+                return
+
+    def turn(self):
+        while True:
+            self.call = read()
+            if self.call.get("method") == "session/prompt":
+                return self.call["params"]["prompt"][0]["text"]
+
+    def say(self, text):
+        for part in (text[:3], text[3:]):
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": self.session, "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}}}})
+
+    def allow(self):
+        got = self.ask("session/request_permission", {"sessionId": self.session, "toolCall": {"title": "make install"}, "options": [
+            {"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]})
+        return got["outcome"].get("optionId") == "yes"
+
+    def stopped(self, v):
+        return v.get("method") == "session/cancel"
+
+    def end(self, fault=""):
+        if fault:
+            send({"jsonrpc": "2.0", "id": self.call["id"], "error": {"code": -1, "message": fault}})
+        else:
+            self.reply(self.call, {"stopReason": "end_turn"})
+
+
+class Pi:
+    def open(self):
+        self.state(read())
+
+    def state(self, v):
+        session = ARGS[ARGS.index("--session-id") + 1]
+        send({"type": "response", "id": v["id"], "success": True, "data": {"sessionId": session, "model": {"provider": "fake", "id": "1"}, "isStreaming": False}})
+
+    def turn(self):
+        while True:
+            v = read()
+            if v["type"] == "get_state":
+                self.state(v)
+            if v["type"] == "prompt":
+                send({"type": "response", "id": v["id"], "success": True})
+                return v["message"]
+
+    def message(self, text, **more):
+        send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": text}] if text else [], **more}})
+
+    def say(self, text):
+        self.message(text)
+
+    def dialog(self, **what):
+        send({"type": "extension_ui_request", "id": "d1", **what})
+        while True:
+            v = read()
+            if v["type"] == "extension_ui_response":
+                return v
+
+    def allow(self):
+        return self.dialog(method="confirm", title="Install?", message="make install").get("confirmed") is True
+
+    def question(self):
+        return self.dialog(method="select", title="Which one?", options=["Red", "Blue"]).get("value", "none")
+
+    def stopped(self, v):
+        return v.get("type") == "abort"
+
+    def end(self, fault=""):
+        if fault:
+            self.message("", stopReason="error", errorMessage=fault)
+        send({"type": "agent_end"})
+
+
+def wait_for_go():
+    while not os.path.exists(os.path.join(ROOT, "go")):
+        time.sleep(0.02)
+
+
+def play(w, scenario, prompt, count):
+    # A real session remembers the report path from its first message, also after a restart.
+    memory = os.path.join(ROOT, "report-path")
+    found = re.search(r"/\S+/result\.md", prompt)
+    if found:
+        with open(memory, "w") as f:
+            f.write(found.group(0))
+    text = f"turn {count}"
+    if scenario == "silent":
+        return w.end()
+    if scenario == "limit":
+        return w.end("You have hit your limit, resets 3am")
+    if scenario == "die":
+        print("fake worker: out of memory", file=sys.stderr, flush=True)
+        sys.exit(9)
+    if scenario == "deaf":
+        while True:
+            time.sleep(1)
+    if scenario in ("stubborn", "listen"):
+        while True:
+            if w.stopped(read()):
+                note("stopped", True)
+    if scenario in ("async", "async-refused") and count == 1:
+        text = w.ask_without_waiting(scenario == "async")
+    if scenario in ("swap", "two"):
+        text = w.swap()
+    if scenario == "slowlimit":
+        wait_for_go()
+        return w.end("You have hit your limit, resets 3am")
+    if scenario == "slow":
+        wait_for_go()
+    if scenario == "ask":
+        text = "allowed" if w.allow() else "refused"
+    if scenario == "question":
+        text = "chose " + w.question()
+    w.say("Working on " + text)
+    if scenario != "noreport":
+        with open(open(memory).read(), "w") as f:
+            f.write(f"Report: {text}\n")
+    w.end()
+
+
+note("args", ARGS)
+note("env", {k: v for k, v in os.environ.items() if k.startswith(("REXY_", "ANTHROPIC_", "CLAUDE", "OPENCODE_"))})
+if SCENARIO == "stubborn":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+if SCENARIO == "hang":
+    while True:
+        read()
+if SCENARIO == "plug":  # Opens its session, then never reads again.
+    worker = Claude()
+    worker.open()
+    while True:
+        time.sleep(1)
+if SCENARIO == "refuse":
+    print("fake worker: please run /login", file=sys.stderr, flush=True)
+    sys.exit(1)
+worker = {"claude": Claude, "codex": Codex, "opencode": Opencode, "pi": Pi}[KIND]()
+worker.open()
+turns = 0
+while True:
+    given = worker.turn()
+    turns += 1
+    play(worker, SCENARIO, given, turns)

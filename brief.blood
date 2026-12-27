@@ -1,0 +1,47 @@
+/// The task a worker receives. The rules follow rex-pack's brief (MIT, Jesse Bounds).
+namespace rexy
+
+pub fn brief(job: Job, work: str, task: str) -> str {
+    let place = if job.branch != "" {
+        "- This directory is a git worktree made for you alone, on branch `${job.branch}`. When you are done,\n  commit all your changes there. Do not push, merge or switch branches."
+    } else {
+        "- Other agents may be working in this directory. Change only the files your task covers, and say so\n  in your report if a file changes under you.\n- Leave git alone unless the task says otherwise: no commit, stash, reset, checkout or rebase."
+    }
+    "# rexy task ${job.id}
+
+You are a worker launched by another coding agent through rexy. Do the task below in
+`${job.dir}`, then write your report.
+
+## Task
+
+${task.trim()}
+
+## Report (required)
+
+When you are finished, or if you cannot finish, write your complete final report as Markdown to
+this exact absolute path:
+
+    ${std.path.join(work, "result.md")}
+
+Include the answer or a summary of what you did, the files you changed, the commands you ran with
+their outcomes, and anything left open. Only this file is returned to the requesting agent.
+
+## Rules
+
+- Stay within the task and the directory above.
+$place
+- Do not rename, move or close Rex sessions, tabs or panes. They belong to the person you work for.
+- Write the report last, then end your turn without follow-up questions.
+"
+}
+
+/// A later message. Its turn needs a report of its own, because the last one was put aside.
+pub fn follow_up(work: str, text: str) -> str {
+    "${text.trim()}\n\nWhen you are finished, write your full report on this message to ${std.path.join(work, "result.md")} and end your turn."
+}
+
+/// Sent when a worker stopped in the middle of a turn. It never repeats the task, because the first
+/// message may already have been acted on.
+pub fn continuation(work: str) -> str {
+    "The previous turn was interrupted. Check what is already done, continue the same task from there, and do not repeat finished steps. Then write the full report to ${std.path.join(work, "result.md")} and end your turn."
+}

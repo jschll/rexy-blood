@@ -1,0 +1,47 @@
+/// Command-line parsing: words and flags, nothing else.
+namespace rexy
+
+pub struct Args { words: Vec<str>, flags: Map<str, str> }
+
+fn long(flag: str) -> str {
+    match flag {
+        "-w" => "worker", "-t" => "task", "-d" => "dir", "-l" => "label", "-m" => "model", "-e" => "effort", "-h" => "help",
+        _ => if flag.starts_with("--") { flag[2..flag.len()].clone() } else { "" },
+    }
+}
+
+fn takes_value(name: str) -> bool {
+    match name {
+        "worker" | "task" | "dir" | "label" | "model" | "effort" | "approvals" | "from" | "block" | "timeout" | "brief" => true,
+        _ => false,
+    }
+}
+
+fn known_switch(name: str) -> bool {
+    match name {
+        "trust" | "trust-hooks" | "worktree" | "keep" | "all" | "check" | "force" | "help" => true,
+        _ => false,
+    }
+}
+
+pub fn parse_args(raw: Vec<str>) -> Args fails { Oops } {
+    let out = Args { words: [], flags: Map.new() }
+    let i: u64 = 0
+    while i < raw.len() {
+        let word = raw[i].clone()
+        i += 1
+        if word == "--" { while i < raw.len() { out.words.push(raw[i].clone()); i += 1 }; break }
+        if !word.starts_with("-") || word == "-" { out.words.push(word); continue }
+        let name = long(word)
+        if takes_value(name) {
+            if i >= raw.len() { fail Oops { text: "$word needs a value" } }
+            out.flags.insert(name, raw[i].clone())
+            i += 1
+        } else if known_switch(name) { out.flags.insert(name, "yes") }
+        else { fail Oops { text: "Unknown option $word" } }
+    }
+    out
+}
+
+pub fn Args.get(a: Args, name: str) -> str { a.flags.lookup(name) ?? "" }
+pub fn Args.on(a: Args, name: str) -> bool { a.flags.contains(name) }

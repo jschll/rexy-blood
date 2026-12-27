@@ -1,0 +1,147 @@
+/// One provider session as a pure state machine: a line in, a `Step` out. It does no I/O, so
+/// every protocol is tested with recorded lines instead of a signed-in CLI.
+namespace rexy
+
+pub struct Agent {
+    kind: Kind
+    dir: str
+    work: str
+    model: str
+    effort: str
+    approvals: str
+    /// Session to continue, empty for a new one.
+    resume: str
+    session: str
+    used: str
+    account: str
+    active: bool
+    stopping: bool
+    turn: str
+    next: u64
+    asks: u64
+    waiting: Map<str, str>
+    text: str
+    ready: bool
+    epoch: u64
+    /// Paths of each announced Codex file change, because its approval request does not repeat them.
+    changes: Map<str, str>
+    /// Answers sent into the running Codex turn and not confirmed yet, by request number.
+    steered: Map<str, str>
+}
+
+pub fn Agent.new(job: Job, work: str, resume: str, session: str) -> Agent {
+    Agent {
+        kind: job.kind, dir: job.dir.clone(), work: work.clone(), model: job.model.clone(), effort: job.effort.clone(),
+        approvals: job.approvals.clone(), resume: resume.clone(), session: session.clone(), used: "", account: "",
+        active: false, stopping: false, turn: "", next: 0, asks: 0, waiting: Map.new(), text: "", ready: false, epoch: job.epoch, changes: Map.new(), steered: Map.new(),
+    }
+}
+
+/// The provider's arguments, without the program itself.
+pub fn Agent.args(a: Agent) -> Vec<str> {
+    match a.kind {
+        .Claude => claude_args(a),
+        .Codex => ["app-server"],
+        .Opencode => ["acp"],
+        .Pi => pi_args(a),
+    }
+}
+
+pub fn Agent.hello(mut a: Agent) -> Step {
+    match a.kind {
+        .Claude => Step.line("{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\"}}"),
+        .Codex => Step.line(a.call("initialize", "{\"clientInfo\":{\"name\":\"rexy\",\"title\":\"rexy\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true,\"requestAttestation\":false}}")),
+        .Opencode => Step.line(a.call("initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"rexy\",\"version\":\"0.1.0\"}}")),
+        .Pi => Step.line("{\"id\":\"hello\",\"type\":\"get_state\"}"),
+    }
+}
+
+/// Starts a turn. The host calls this only when the session is ready and idle.
+pub fn Agent.prompt(mut a: Agent, input: str) -> Step {
+    a.active = true
+    a.stopping = false
+    a.text = ""
+    match a.kind {
+        .Claude => claude_prompt(a, input),
+        .Codex => codex_prompt(mut a, input),
+        .Opencode => acp_prompt(mut a, input),
+        .Pi => Step.line("{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":${rexy.js.q(input)}}"),
+    }
+}
+
+pub fn Agent.interrupt(mut a: Agent) -> Step {
+    if !a.active { return Step.none() }
+    a.stopping = true
+    match a.kind {
+        .Claude => Step.line("{\"type\":\"control_request\",\"request_id\":\"stop\",\"request\":{\"subtype\":\"interrupt\"}}"),
+        .Codex => if a.turn == "" { Step.none() } else {
+            Step.line(a.call("turn/interrupt", "{\"threadId\":${rexy.js.q(a.session)},\"turnId\":${rexy.js.q(a.turn)}}"))
+        },
+        .Opencode => Step.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${rexy.js.q(a.session)}}}"),
+        .Pi => Step.line("{\"id\":\"stop\",\"type\":\"abort\"}"),
+    }
+}
+
+pub fn Agent.feed(mut a: Agent, line: str) -> Step {
+    let v = rexy.js.parse(line)
+    if !(v is std.json.Value.Object) { return Step.none() }
+    match a.kind {
+        .Claude => claude_feed(mut a, v),
+        .Codex => codex_feed(mut a, v),
+        .Opencode => acp_feed(mut a, v),
+        .Pi => pi_feed(mut a, v),
+    }
+}
+
+/// The provider's reply to a person's decision.
+pub fn Agent.decide(mut a: Agent, ask: Ask, d: Decision) -> Step {
+    match a.kind {
+        .Claude => claude_decide(ask, d),
+        .Codex => codex_decide(mut a, ask, d),
+        .Opencode => acp_decide(ask, d),
+        .Pi => pi_decide(ask, d),
+    }
+}
+
+/// A JSON-RPC request. The method is remembered so the reply can be matched.
+pub fn Agent.call(mut a: Agent, method: str, params: str) -> str {
+    a.next += 1
+    let id = "${a.next}"
+    a.waiting.insert(id.clone(), method.clone())
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${rexy.js.q(method)},\"params\":$params}"
+}
+
+pub fn Agent.ended(mut a: Agent, how: End, text: str) -> Step {
+    a.active = false
+    a.turn = ""
+    let real: End = if a.stopping && how != .Completed { .Interrupted } else { how }
+    a.stopping = false
+    Step.event(.Ended { how: real, fault: fault_of(text), text: text.clone() })
+}
+
+pub fn Agent.became_ready(mut a: Agent) -> Step {
+    a.ready = true
+    Step.event(.Ready { session: a.session.clone(), model: a.used.clone(), account: a.account.clone() })
+}
+
+pub fn Agent.ask(mut a: Agent, kind: AskKind, title: str, detail: str, move questions: Vec<Question>, native: str, method: str, payload: str) -> Step {
+    a.asks += 1
+    Step.event(.Asked { ask: Ask {
+        // The epoch keeps an ID from meaning another request after a restart.
+        id: "r${a.epoch}-${a.asks}", kind, title: title.clone(), detail: detail.clone(), questions,
+        native: native.clone(), method: method.clone(), payload: payload.clone(),
+    } })
+}
+
+pub fn Agent.report(a: Agent) -> str { std.path.join(a.work, "result.md") }
+
+pub fn broken(text: str) -> Step { Step.event(.Broken { fault: fault_of(text), text: text.clone() }) }
+
+pub fn options_of(items: Vec<std.json.Value>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        let label = if item is std.json.Value.Str { rexy.js.text(item, "") } else { rexy.js.text(item, key) }
+        out.push(label)
+    }
+    out
+}
