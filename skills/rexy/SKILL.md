@@ -11,6 +11,9 @@ file it writes. You interpret the request, write the brief and judge the result.
 If your own task says you are a worker launched through rexy, do that task yourself and do not
 launch further workers.
 
+If you have rexy's MCP tools (`launch`, `wait`, `result` and so on), use them instead of the shell
+commands below. The rules are the same, and `wait` gives an `outcome` in place of an exit code.
+
 ## Run a task
 
 ```sh
@@ -33,7 +36,7 @@ Keep `--timeout` below the time limit of your own shell tool and call `wait` aga
 |---|---|---|
 | 0 | all done | `rexy result JOB` for each |
 | 10 | a worker needs a decision | see below |
-| 11 | failed, interrupted or cancelled | read `detail`; `rexy resume JOB` if it was interrupted |
+| 11 | failed, interrupted or cancelled | read `detail`; `rexy resume JOB` if it was interrupted. After a restart of Rex, wait a minute first: the job may continue by itself |
 | 12 | usage limit | tell the user; offer another worker |
 | 124 | still working | wait again |
 
@@ -72,6 +75,11 @@ the user instead. OpenCode follows its own permission rules and Pi never asks. B
   `rexy resume JOB -t "..."` reopens the same session.
 - `rexy cancel JOB` ends it for good.
 - `rexy ls` lists the jobs this pane started, `rexy ls --all` every job.
+
+With `--layout board` a worker starts out of sight and the user follows it on the board (`rexy board`).
+Use it when the user asks for it or for four or more workers. `rexy show JOB` and `rexy hide JOB` move
+a worker's terminal. If rexy says that Rex does not know the board, tell the user about
+`rexy rex install`. It changes their Rex config, so do not run it yourself without a yes.
 
 Cancel or collect every job you started before you finish.
 

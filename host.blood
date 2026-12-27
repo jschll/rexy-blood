@@ -31,13 +31,9 @@ pub fn host_main(id: str) -> u8 needs { Os } {
     try { host_run(id)?; 0 } catch { Oops { text } => { std.sys.Stdio.eprintln("rexy: $text"); 1 } }
 }
 
-/// A status check holds this lock for an instant, so one refusal does not mean another host.
 fn host_lock(id: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Oops } {
-    for _ in 0..40u64 {
-        if take_lock(id, "host.lock") is .Some(fd) { return move fd }
-        nap(50)
-    }
-    fail Oops { text: "Another host already runs job $id" }
+    let _ = load_job(id)?
+    try_lock(job_file(id, "host.lock"), 200) ?? { fail Oops { text: "Another host already runs job $id" } }
 }
 
 /// Marks a host start that the CLI reported as failed. Only that start is affected, not a resume.
@@ -54,6 +50,16 @@ fn host_run(id: str) needs { Os } fails { Oops } {
     let resume = if state.turn > 0 { state.session.clone() } else { "" }
     let fresh = if resume == "" { (std.Uuid.v4() catch { _ => fail Oops { text: "No random numbers available" } }).text() } else { resume.clone() }
     let agent = Agent.new(job, work, resume, fresh)
+    // Rex may start a host again without `resume`. Requests then need IDs of their own, and orders the
+    // last host never confirmed are not replayed.
+    let runs = job_file(id, "runs-${job.epoch}")
+    let earlier = slurp(runs).trim().len()
+    save(runs, "x".repeat(earlier + 1))?
+    if earlier > 0 {
+        agent.run = "${job.epoch}.${earlier + 1}"
+        let inbox = job_file(id, "inbox")
+        for name in names(inbox) { if !name.ends_with("-resume.json") { std.sys.Fs.remove(std.path.join(inbox, name)) ?? () } }
+    }
     let first = if state.turn == 0 { brief(job, work, slurp(job_file(id, "task.md"))) } else if state.dispatched { continuation(work) } else { "" }
     state.asks = []
     state.status = .Starting
@@ -80,6 +86,7 @@ fn host_run(id: str) needs { Os } fails { Oops } {
         return
     } }
     remember_worker(id, child.pid().to_u64())
+    survive_restart(h, true)
     pump(mut h, mut child, signals)
     std.sys.IoChild.abort(move child)
     std.sys.Fs.remove(job_file(id, "worker.pid")) ?? ()
@@ -107,7 +114,7 @@ pub fn reap_worker(id: str) needs { Os } {
 /// The worker's environment: ours, without rexy's own variables and without anything that would
 /// point Claude at an API key or make it believe it runs inside another Claude.
 pub fn keeps_env(kind: Kind, key: str) -> bool {
-    if key.starts_with("REXY_") { return false }
+    if key.starts_with("REXY_") || key == "OSC7577_TOKEN" || key == "REX_BLOCK" { return false }
     if kind == .Claude && (key.starts_with("ANTHROPIC_") || key.starts_with("CLAUDE_CODE_") || key == "CLAUDECODE") { return false }
     if kind == .Opencode && (key == "OPENCODE_CONFIG_PROJECT_DISABLE" || key == "OPENCODE_DISABLE_PROJECT_CONFIG") { return false }
     true
@@ -120,6 +127,8 @@ fn worker_env(job: Job) -> Vec<str> needs { std.sys.Env } {
         let value = e.value.to_str() ?? { continue }
         if key != "" && keeps_env(job.kind, key) { out.push("$key=$value") }
     }
+    // Keeps a worker's own rexy MCP server from offering it further workers.
+    out.push("REXY_WORKER=${job.id}")
     if job.kind == .Opencode && !job.trust_hooks { out.push("OPENCODE_CONFIG_PROJECT_DISABLE=1"); out.push("OPENCODE_DISABLE_PROJECT_CONFIG=1") }
     out
 }
@@ -186,6 +195,7 @@ fn begin(mut h: Host, mut child: std.sys.IoChild) needs { Os } {
     h.state.status = .Working
     h.state.detail = ""
     if !keep(mut h) { return }
+    survive_restart(h, true)
     let step = h.agent.prompt(input)
     apply(mut h, mut child, move step)
 }
@@ -206,6 +216,7 @@ fn settle(mut h: Host, status: Status, detail: str) needs { Os } {
     h.state.asks = []
     let _ = keep(mut h)
     say(h, "\n[${status_name(status)}] ${h.state.detail}\n")
+    survive_restart(h, false)
 }
 
 fn gone(mut h: Host) needs { Os } {
@@ -407,10 +418,29 @@ fn say(h: Host, text: str) needs { Os } {
 }
 
 fn show_status(h: Host) needs { Os } {
-    if !std.sys.Stdio.is_tty(1) { return }
-    let word = match h.state.status {
-        .Starting | .Working => "working", .Blocked => "blocked", .Done => "done", _ => "error",
+    let (word, kind) = match h.state.status {
+        .Starting | .Working => ("working", ""),
+        .Blocked => ("blocked", if h.state.asks.len() > 0 && h.state.asks[0].kind == .Question { "question" } else { "permission" }),
+        .Done => ("done", ""),
+        .Interrupted | .Cancelled => ("idle", ""),
+        .Failed | .Limited => ("error", ""),
     }
-    let bytes = std.bytes.of_str(rexy.rex.status_escape(word))
+    let about = if h.state.status == .Blocked && h.state.asks.len() > 0 { h.state.asks[0].title.clone() } else { h.state.detail.clone() }
+    escape(rexy.rex.status_escape(word, kind, "${h.job.label}${if about == "" { "" } else { ": $about" }}"))
+}
+
+fn escape(text: str) needs { Os } {
+    if !std.sys.Stdio.is_tty(1) { return }
+    let bytes = std.bytes.of_str(text)
     std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+/// Asks Rex to run this host again if Rex itself restarts, or takes that back once nothing is left to
+/// continue. The new host then goes on like one after a crash. The report cannot name a custom home.
+fn survive_restart(h: Host, wanted: bool) needs { Os } {
+    let token = env("OSC7577_TOKEN")
+    if token == "" || env("REXY_HOME") != "" { return }
+    let program = me() catch { Oops { .. } => return }
+    let argv: Vec<str> = if wanted { [program, "host", h.job.id.clone()] } else { [] }
+    escape(rexy.rex.resume_escape(std.sys.Process.pid().to_u64(), now_ms() / 1000, argv, token))
 }

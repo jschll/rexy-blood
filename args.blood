@@ -12,7 +12,7 @@ fn long(flag: str) -> str {
 
 fn takes_value(name: str) -> bool {
     match name {
-        "worker" | "task" | "dir" | "label" | "model" | "effort" | "approvals" | "from" | "block" | "timeout" | "brief" => true,
+        "worker" | "task" | "dir" | "label" | "model" | "effort" | "approvals" | "from" | "block" | "layout" | "timeout" | "brief" => true,
         _ => false,
     }
 }

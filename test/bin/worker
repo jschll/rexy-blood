@@ -55,7 +55,8 @@ class Claude:
                 return v["response"]["response"]
 
     def allow(self):
-        return self.request("Bash", {"command": "make install"})["behavior"] == "allow"
+        command = "make install" if SCENARIO != "longask" else "\n".join(f"step {n}" for n in range(1, 60)) + "\nlast step"
+        return self.request("Bash", {"command": command})["behavior"] == "allow"
 
     def question(self):
         answer = self.request("AskUserQuestion", {"questions": [{"question": "Which one?", "options": [{"label": "Red"}, {"label": "Blue"}]}]})
@@ -240,7 +241,7 @@ def wait_for_go():
 
 def play(w, scenario, prompt, count):
     # A real session remembers the report path from its first message, also after a restart.
-    memory = os.path.join(ROOT, "report-path")
+    memory = os.path.join(ROOT, "report-path-" + os.environ.get("REXY_WORKER", ""))
     found = re.search(r"/\S+/result\.md", prompt)
     if found:
         with open(memory, "w") as f:
@@ -269,7 +270,7 @@ def play(w, scenario, prompt, count):
         return w.end("You have hit your limit, resets 3am")
     if scenario == "slow":
         wait_for_go()
-    if scenario == "ask":
+    if scenario in ("ask", "longask"):
         text = "allowed" if w.allow() else "refused"
     if scenario == "question":
         text = "chose " + w.question()
@@ -281,7 +282,8 @@ def play(w, scenario, prompt, count):
 
 
 note("args", ARGS)
-note("env", {k: v for k, v in os.environ.items() if k.startswith(("REXY_", "ANTHROPIC_", "CLAUDE", "OPENCODE_"))})
+note("job", os.environ.get("REXY_WORKER"))
+note("env", {k: v for k, v in os.environ.items() if k != "REXY_WORKER" and k.startswith(("REXY_", "REX_BLOCK", "ANTHROPIC_", "CLAUDE", "OPENCODE_"))})
 if SCENARIO == "stubborn":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)

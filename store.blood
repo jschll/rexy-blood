@@ -100,15 +100,29 @@ pub fn check_state(id: str) needs { std.sys.Fs, std.sys.Env } fails { Oops } {
     let _ = std.json.decode<State>(slurp(path)) catch { _ => fail Oops { text: "$path is missing or damaged" } }
 }
 
-/// The lock a live host holds for its whole life. The kernel drops it when the host dies.
-pub fn take_lock(id: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env } {
-    let fd = std.sys.Fs.open(job_file(id, name), .ReadWriteCreate) ?? { return .None }
+/// Takes the lock file at `path`, or nothing when another process holds it. The kernel drops a lock
+/// when its holder dies.
+pub fn lock_file(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) ?? { return .None }
     let free = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
     if free { return .Some(move fd) }
     std.sys.Fs.close_quiet(move fd)
     .None
 }
 
+/// Tries `times` times, 50 ms apart. A look at a lock holds it for an instant, so one refusal does not
+/// mean that it is taken.
+pub fn try_lock(path: str, times: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..times {
+        if lock_file(path) is .Some(fd) { return .Some(move fd) }
+        nap(50)
+    }
+    .None
+}
+
+pub fn take_lock(id: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env } { lock_file(job_file(id, name)) }
+
+/// A live host holds this lock for its whole life.
 pub fn host_alive(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !exists(job_file(id, "host.lock")) { return false }
     match take_lock(id, "host.lock") {

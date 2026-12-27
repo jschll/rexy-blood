@@ -1,22 +1,6 @@
 /// The `rexy` command. Results are JSON on stdout; problems are one line on stderr.
 namespace rexy
 
-@derive(std.Json, Eq, Show)
-pub struct View {
-    id: str
-    worker: str
-    label: str
-    dir: str
-    status: str
-    detail: str
-    model: str
-    turn: u64
-    block: str
-    branch: str
-    asks: Vec<Ask>
-    parent: str
-}
-
 const HELP: str = "rexy: run other coding agents in Rex panes and collect their reports
 
   rexy launch -w WORKER -t TASK   start a worker beside this pane, print its job
@@ -24,6 +8,7 @@ const HELP: str = "rexy: run other coding agents in Rex panes and collect their 
        --worktree [--from REF]    give it its own git worktree
        --trust                    trust this folder for this worker
        --trust-hooks              also run the project's own hooks and plugins
+       --layout panes|board       a pane of its own, or out of sight and on the board
        --block BLOCK              the pane to open beside, outside a Rex pane
   rexy wait JOB... [--timeout S]  0 done, 10 needs you, 11 failed, 12 usage limit, 124 still working
   rexy run ...                    launch, wait and result in one step
@@ -34,11 +19,16 @@ const HELP: str = "rexy: run other coding agents in Rex panes and collect their 
   rexy answer JOB REQUEST VALUE...  one value per question
   rexy resume JOB [-t TEXT] [--trust-hooks]  continue a stopped job in a new pane
   rexy cancel JOB...
+  rexy board [--block BLOCK]      open the board of this pane's workers, a native Rex block
+  rexy show|hide JOB              bring a worker's terminal into view below this pane, or out of it
+  rexy mcp                        the same tools for an agent, over stdio
   rexy workers [--check] | doctor
   rexy config [set WORKER.FIELD VALUE | unset WORKER.FIELD]
+  rexy config set layout board    keep new workers out of sight, on the board
   rexy playbooks | playbook NAME
   rexy wt NAME [--from REF] | wt list | wt cleanup NAME [--force]
   rexy install-skill
+  rexy rex install|uninstall      add the board, palette command and resume rule to Rex's config
 "
 
 pub fn main() -> u8 {
@@ -54,12 +44,12 @@ fn command(raw: Vec<str>) -> u8 needs { Os } fails { Oops } {
     if a.words.len() == 0 || a.on("help") || a.words[0] == "help" { print(HELP); return 0 }
     let rest = a.words.slice(1, a.words.len())
     match a.words[0] {
-        "launch" => { let job = launch(a)?; show(view(job.id)?); 0 },
+        "launch" => { let id = start_job(a)?; show_view(view(id)?); 0 },
         "run" => {
-            let job = launch(a)?
-            std.sys.Stdio.eprintln("rexy: started ${job.id}")
-            let code = wait([job.id.clone()], timeout(a, 0)?)?
-            if code == 0 { result(job.id, a.on("keep"))? } else { show(view(job.id)?) }
+            let id = start_job(a)?
+            std.sys.Stdio.eprintln("rexy: started $id")
+            let code = wait([id.clone()], timeout(a, 0)?)?
+            if code == 0 { print(result(id, a.on("keep"))?) } else { show_view(view(id)?) }
             code
         },
         "wait" => {
@@ -70,9 +60,9 @@ fn command(raw: Vec<str>) -> u8 needs { Os } fails { Oops } {
             print("${std.json.encode_pretty(views)}\n")
             code
         },
-        "result" => { result(one(rest)?, a.on("keep"))?; 0 },
-        "status" => { show(view(one(rest)?)?); 0 },
-        "ls" => { print("${std.json.encode_pretty(list(a.on("all")))}\n"); 0 },
+        "result" => { print(result(one(rest)?, a.on("keep"))?); 0 },
+        "status" => { show_view(view(one(rest)?)?); 0 },
+        "ls" => { print("${std.json.encode_pretty(list(if a.on("all") { "" } else { pick([env("REX_BLOCK"), "none"]) }))}\n"); 0 },
         "send" => {
             let text = task_text(a)?
             order(one(rest)?, Order { op: "send", ask: "", text, values: [] })?
@@ -88,7 +78,12 @@ fn command(raw: Vec<str>) -> u8 needs { Os } fails { Oops } {
             order(rest[0], Order { op: "answer", ask: rest[1].clone(), text: "", values: rest.slice(2, rest.len()) })?
             0
         },
-        "resume" => { resume(one(rest)?, a)?; show(view(rest[0])?); 0 },
+        "resume" => {
+            let text = if a.on("task") || a.on("brief") { task_text(a)? } else { "" }
+            resume(one(rest)?, text, a.on("trust-hooks"), a.get("block"))?
+            show_view(view(rest[0])?)
+            0
+        },
         "cancel" => {
             if rest.len() == 0 { fail Oops { text: "cancel needs at least one job" } }
             for id in rest { let _ = load_job(id)? }
@@ -97,6 +92,21 @@ fn command(raw: Vec<str>) -> u8 needs { Os } fails { Oops } {
             if failed.len() > 0 { fail Oops { text: std.text.join(failed, "; ") } }
             0
         },
+        "show" | "hide" => { show(one(rest)?, pick([a.get("block"), env("REX_BLOCK")]), a.words[0] == "show")?; 0 },
+        "board" => {
+            let parent = pick([a.get("block"), env("REX_BLOCK")])
+            if parent == "" { fail Oops { text: "Not in a Rex pane. Name one with --block" } }
+            print("${open_board(parent, true)?}\n")
+            0
+        },
+        // For the board: `feed PARENT|all [JOB]`.
+        "feed" => {
+            if rest.len() == 0 || rest.len() > 2 { fail Oops { text: "Use feed PARENT|all [JOB]" } }
+            print("${feed(if rest[0] == "all" { "" } else { rest[0].clone() }, if rest.len() == 2 { rest[1].clone() } else { "" })?}\n")
+            0
+        },
+        "rex" => { rexy.plugin.run(one(rest)?)?; 0 },
+        "mcp" => rexy.mcp.serve(),
         "workers" => { workers(a.on("check"))?; 0 },
         "doctor" => doctor()?,
         "config" => { configure(rest)?; 0 },
@@ -107,10 +117,21 @@ fn command(raw: Vec<str>) -> u8 needs { Os } fails { Oops } {
             print(slurp(found.path))
             0
         },
-        "wt" => { worktree(rest, a)?; 0 },
+        "wt" => { print(worktree(rest, cwd(), a.get("from"), a.on("force"))?); 0 },
         "install-skill" => { install_skill()?; 0 },
         _ => fail Oops { text: "Unknown command ${a.words[0]}. See rexy help" },
     }
+}
+
+fn start_job(a: Args) -> str needs { Os } fails { Oops } {
+    if a.words.len() != 1 { fail Oops { text: "Unexpected ${rexy.js.q(a.words[1])}. Quote the task: -t \"...\"" } }
+    let done = launch(Launch {
+        worker: a.get("worker"), task: task_text(a)?, dir: a.get("dir"), label: a.get("label"), model: a.get("model"), effort: a.get("effort"),
+        approvals: a.get("approvals"), layout: a.get("layout"), worktree: a.on("worktree"), from: a.get("from"), trust: a.on("trust"),
+        trust_hooks: a.on("trust-hooks"), block: a.get("block"),
+    })?
+    if done.note != "" { std.sys.Stdio.eprintln("rexy: ${done.note}") }
+    done.id
 }
 
 fn print(text: str) needs { std.sys.Stdio } {
@@ -118,7 +139,7 @@ fn print(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(bytes.view_of()) ?? ()
 }
 
-fn show(v: View) needs { std.sys.Stdio } { print("${std.json.encode_pretty(v)}\n") }
+fn show_view(v: View) needs { std.sys.Stdio } { print("${std.json.encode_pretty(v)}\n") }
 
 fn one(rest: Vec<str>) -> str fails { Oops } {
     if rest.len() != 1 { fail Oops { text: "Expected exactly one name" } }
@@ -140,269 +161,6 @@ fn task_text(a: Args) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Oops } 
     } else { a.get("task") }
     if text.trim() == "" { fail Oops { text: "Give the text with -t TEXT, -t - or --brief FILE" } }
     text
-}
-
-fn view(id: str) -> View needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Oops } {
-    let job = load_job(id)?
-    let s = load_state(id)
-    let now = status_now(job, s)
-    let live = now == .Blocked
-    View {
-        id: job.id.clone(), worker: job.worker.clone(), label: job.label.clone(), dir: job.dir.clone(), status: status_name(now),
-        detail: if now == .Interrupted && s.status != .Interrupted { "its host stopped; continue with rexy resume ${job.id}" } else { s.detail.clone() },
-        model: s.model.clone(), turn: s.turn, block: job.block.clone(), branch: job.branch.clone(), asks: if live { shown(s.asks) } else { [] }, parent: job.parent.clone(),
-    }
-}
-
-/// Requests as a person may read them, without characters that hide or reorder text.
-fn shown(asks: Vec<Ask>) -> Vec<Ask> {
-    let out: Vec<Ask> = []
-    for a in asks {
-        let questions: Vec<Question> = []
-        for q in a.questions {
-            let options: Vec<str> = []
-            for o in q.options { options.push(clean(o)) }
-            questions.push(Question { id: clean(q.id), text: clean(q.text), options })
-        }
-        out.push(Ask { id: a.id.clone(), kind: a.kind, title: clean(a.title), detail: clean(a.detail), questions, native: a.native.clone(), method: a.method.clone(), payload: clean(a.payload) })
-    }
-    out
-}
-
-fn list(all: bool) -> Vec<View> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let out: Vec<View> = []
-    let mine = env("REX_BLOCK")
-    for id in names(jobs_root()) {
-        let v = view(id) ?? { continue }
-        if all || v.parent == mine { out.push(v) }
-    }
-    out
-}
-
-fn launch(a: Args) -> Job needs { Os } fails { Oops } {
-    if a.words.len() != 1 { fail Oops { text: "Unexpected ${rexy.js.q(a.words[1])}. Quote the task: -t \"...\"" } }
-    let name = a.get("worker")
-    if name == "" { fail Oops { text: "Choose a worker with -w. See rexy workers" } }
-    let w = load_config()?.find(name) ?? { fail Oops { text: "Unknown worker $name. See rexy workers" } }
-    let kind = kind_of(w.base) ?? { fail Oops { text: "Worker $name has no valid use setting" } }
-    let task = task_text(a)?
-    let approvals = pick([a.get("approvals"), w.approvals.clone(), "auto"])
-    if approvals != "auto" && approvals != "ask" { fail Oops { text: "--approvals must be auto or ask" } }
-    if approvals == "ask" && (kind == .Opencode || kind == .Pi) { fail Oops { text: "${w.base} cannot be made to ask first, so --approvals ask is refused" } }
-    let command = program(w)?
-    let start = if a.on("dir") { a.get("dir") } else { "." }
-    let dir = std.sys.Fs.resolve(start) catch { _ => fail Oops { text: "No folder $start" } }
-    if !exists(std.path.join(dir, ".")) { fail Oops { text: "No folder $start" } }
-    if !a.on("trust") && !rexy.trust.folder(kind, dir) {
-        fail Oops { text: "${w.base} has no saved trust for $dir. If it is the user's own project, launch again with --trust" }
-    }
-    refuse_hooks(kind, dir, a.on("trust-hooks"))?
-    let parent = pick([a.get("block"), env("REX_BLOCK")])
-    if parent == "" { fail Oops { text: "Not in a Rex pane. Name one with --block" } }
-    if rexy.rex.pane(parent) != .Open { fail Oops { text: "Rex does not confirm that pane $parent is open" } }
-    let id = new_id(w.name)?
-    let job = Job {
-        id: id.clone(), worker: w.name.clone(), kind, command, dir, label: pick([a.get("label"), "$name worker"]),
-        model: pick([a.get("model"), w.model.clone()]), effort: pick([a.get("effort"), w.effort.clone()]), approvals,
-        trust_hooks: a.on("trust-hooks"), parent, block: "", created_ms: now_ms(), epoch: 1, repo: "", worktree: "", branch: "", base: "",
-    }
-    if a.on("worktree") {
-        let repo = rexy.git.repo(job.dir) ?? { fail Oops { text: "${job.dir} is not in a git repository" } }
-        job.branch = "rexy/$id"
-        job.base = rexy.git.head(job.dir)
-        job.worktree = rexy.git.create(repo, job.branch, pick([a.get("from"), "HEAD"]))?
-        job.repo = repo.main.clone()
-        job.dir = job.worktree.clone()
-        // Another revision can bring other hooks than the checkout that was just looked at.
-        refuse_hooks(kind, job.dir, job.trust_hooks) catch { Oops { text } => {
-            rexy.git.remove(repo, job.branch, true) ?? ()
-            fail Oops { text }
-        } }
-        if rexy.git.dirty(repo.top) { std.sys.Stdio.eprintln("rexy: uncommitted changes in ${repo.top} are not in the worktree") }
-    }
-    make_job_dir(id)?
-    for part in ["work", "inbox", "done"] { make_dir(job_file(id, part))? }
-    save(job_file(id, "task.md"), task)?
-    let state = State.fresh()
-    save_state(id, mut state)?
-    open_pane(mut job)?
-    job
-}
-
-fn refuse_hooks(kind: Kind, dir: str, allowed: bool) needs { Os } fails { Oops } {
-    if allowed { return }
-    let found = rexy.trust.hooks(kind, dir)
-    if found != "" { fail Oops { text: "$found can run project code. Review it, then add --trust-hooks" } }
-}
-
-fn pick(options: Vec<str>) -> str {
-    for o in options { if o != "" { return o.clone() } }
-    ""
-}
-
-fn new_id(worker: str) -> str needs { std.sys.Clock, std.sys.Random } fails { Oops } {
-    let id = std.Uuid.v4() catch { _ => fail Oops { text: "No random numbers available" } }
-    let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%d-%H%M%S")
-    "$worker-$stamp-${id.text()[0..6]}"
-}
-
-/// Opens the pane, below the parent's newest open worker or else to the parent's right. The job is
-/// saved first, because the host reads it as soon as the pane starts.
-fn open_pane(mut job: Job) needs { Os } fails { Oops } {
-    save_job(job)?
-    let anchor = job.parent.clone()
-    let below = false
-    let newest: i64 = 0
-    for id in names(jobs_root()) {
-        let other = load_job(id) ?? { continue }
-        if other.id == job.id || other.parent != job.parent || other.block == "" || other.created_ms < newest { continue }
-        if rexy.rex.pane(other.block) == .Open { anchor = other.block.clone(); below = true; newest = other.created_ms }
-    }
-    let me = std.sys.Process.self_path() catch { e => fail Oops { text: "Cannot find the rexy program: $e" } }
-    job.block = rexy.rex.split(anchor, below, job.dir, job.label, host_command(me, env("REXY_HOME"), job.id)) catch { Oops { text } => {
-        if give_up(job, text) { fail Oops { text: "$text. The worker had already finished, see rexy result ${job.id} --keep" } }
-        fail Oops { text }
-    } }
-    save_job(job)?
-}
-
-/// Rex may have opened the pane although its answer failed or came too late. A host that still
-/// starts, or already runs, must end, because the caller is told that nothing was launched. True if
-/// the worker was faster and finished its turn.
-fn give_up(job: Job, why: str) -> bool needs { Os } {
-    save(abandoned(job), why) ?? ()
-    for _ in 0..50u64 { if !host_alive(job.id) { break }; nap(100) }
-    reap_worker(job.id)
-    let s = load_state(job.id)
-    if s.status == .Done { return true }
-    s.status = .Failed
-    s.detail = why.clone()
-    save_state(job.id, mut s) ?? ()
-    false
-}
-
-/// Rex starts panes from its own environment, so a custom home is passed on explicitly.
-pub fn host_command(me: str, home: str, id: str) -> Vec<str> {
-    if home == "" { [me.clone(), "host", id.clone()] } else { ["/usr/bin/env", "REXY_HOME=$home", me.clone(), "host", id.clone()] }
-}
-
-/// Exit code for a set of statuses, or none while it is worth waiting on. A job that needs a person
-/// ends the wait at once, even if others are still working.
-pub fn verdict(all: Vec<Status>) -> Option<u8> {
-    let busy = false
-    let code: u8 = 0
-    for s in all {
-        match s {
-            .Blocked => { return .Some(10) },
-            .Limited => { code = 12 },
-            .Failed | .Interrupted | .Cancelled => { if code != 12 { code = 11 } },
-            .Starting | .Working => { busy = true },
-            .Done => {},
-        }
-    }
-    if code != 0 { return .Some(code) }
-    if busy { .None } else { .Some(0) }
-}
-
-fn wait(ids: Vec<str>, seconds: i64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Oops } {
-    let start = now_ms()
-    while true {
-        let all: Vec<Status> = []
-        for id in ids { all.push(status_now(load_job(id)?, load_state(id))) }
-        if verdict(all) is .Some(code) { return code }
-        if seconds > 0 && now_ms() - start > seconds * 1000 { return 124 }
-        nap(250)
-    }
-    124
-}
-
-fn result(id: str, keep: bool) needs { Os } fails { Oops } {
-    let job = load_job(id)?
-    let s = load_state(id)
-    let now = status_now(job, s)
-    if now != .Done { fail Oops { text: "No result yet for $id (${status_name(now)}) ${s.detail}" } }
-    let report = slurp(job_file(id, "work/result.md"))
-    let body = if report.trim() != "" { report } else { "(The worker wrote no report. This is its last message.)\n\n${slurp(job_file(id, "last.md"))}" }
-    print("Model: ${s.model}\n\n${clean(body).trim()}\n")
-    if keep { return }
-    if host_alive(id) { order(id, Order { op: "close", ask: "", text: "", values: [] })? }
-    rexy.rex.close(job.block)
-}
-
-/// Hands an order to the job's host and waits until the host says what became of it.
-fn order(id: str, o: Order) needs { Os } fails { Oops } {
-    let _ = load_job(id)?
-    if !host_alive(id) { fail Oops { text: "The worker for $id is not running. Continue it with rexy resume $id" } }
-    let name = "${now_ms()}-${std.sys.Process.pid()}.json"
-    let path = std.path.join(job_file(id, "inbox"), name)
-    save(path, std.json.encode(o))?
-    let done = std.path.join(job_file(id, "done"), name)
-    for _ in 0..200u64 {
-        if exists(done) {
-            let reply = slurp(done)
-            std.sys.Fs.remove(done) ?? ()
-            if reply.starts_with("error: ") { fail Oops { text: reply[7..reply.len()].clone() } }
-            return
-        }
-        nap(50)
-    }
-    // Taken back if the host never looked, so it cannot act on it later.
-    let unread = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
-    fail Oops { text: if unread { "The worker did not respond; nothing was sent" } else { "The worker took the order but did not confirm it. Check rexy status $id before you repeat it" } }
-}
-
-fn cancel(id: str) needs { Os } fails { Oops } {
-    let job = load_job(id)?
-    // A finished job only loses its pane. Its report stays readable.
-    if status_now(job, load_state(id)) == .Done {
-        if host_alive(id) { order(id, Order { op: "close", ask: "", text: "", values: [] })? }
-        rexy.rex.close(job.block)
-        host_gone(id)?
-        return
-    }
-    save(job_file(id, "stop"), "cancelled\n")?
-    for _ in 0..60u64 { if !host_alive(id) { break }; nap(100) }
-    // A host can hang on a worker that reads nothing. Without the worker it comes free.
-    reap_worker(id)
-    rexy.rex.close(job.block)
-    host_gone(id)?
-}
-
-fn host_gone(id: str) needs { Os } fails { Oops } {
-    for _ in 0..30u64 { if !host_alive(id) { return }; nap(100) }
-    fail Oops { text: "$id was told to stop, but its host still runs" }
-}
-
-fn resume(id: str, a: Args) needs { Os } fails { Oops } {
-    let _ = load_job(id)?
-    let lock = take_lock(id, "resume.lock") ?? { fail Oops { text: "$id is being resumed already" } }
-    defer std.sys.Fs.close_quiet(move lock)
-    check_state(id)?
-    let job = load_job(id)?
-    let s = load_state(id)
-    let now = status_now(job, s)
-    let text = if a.on("task") || a.on("brief") { task_text(a)? } else { "" }
-    if now == .Cancelled { fail Oops { text: "$id was cancelled. Launch a new job instead" } }
-    if now == .Starting || now == .Working || now == .Blocked { fail Oops { text: "$id is still running (${status_name(now)})" } }
-    if s.turn > 0 && !s.dispatched && s.queue.len() == 0 && text == "" { fail Oops { text: "$id finished its last turn. Say what to do next with -t" } }
-    if host_alive(id) { fail Oops { text: "$id still has its pane. Use rexy send $id" } }
-    if a.on("trust-hooks") { job.trust_hooks = true }
-    refuse_hooks(job.kind, job.dir, job.trust_hooks)?
-    let parent = pick([a.get("block"), env("REX_BLOCK"), job.parent.clone()])
-    if rexy.rex.pane(parent) != .Open { fail Oops { text: "Rex does not confirm that pane $parent is open" } }
-    // Orders left by a dead host were never confirmed, so they are not replayed.
-    for name in names(job_file(id, "inbox")) { std.sys.Fs.remove(std.path.join(job_file(id, "inbox"), name)) ?? () }
-    if text != "" { save(std.path.join(job_file(id, "inbox"), "${now_ms()}-resume.json"), std.json.encode(Order { op: "send", ask: "", text, values: [] }))? }
-    s.status = .Starting
-    s.asks = []
-    save_state(id, mut s)?
-    let old = job.block.clone()
-    job.parent = parent
-    job.block = ""
-    job.epoch += 1
-    job.created_ms = now_ms()
-    rexy.rex.close(old)
-    open_pane(mut job)?
 }
 
 @derive(std.Json, Eq, Show)
@@ -440,6 +198,7 @@ fn doctor() -> u8 needs { Os } fails { Oops } {
     if block == "" { print("note  not in a Rex pane; launch needs --block\n") }
     else if rexy.rex.pane(block) == .Open { print("ok    this pane is known to Rex\n") }
     else { print("FAIL  Rex does not know this pane\n"); ok = false }
+    print(if rexy.rex.board_known() { "ok    board available\n" } else { "note  no board; add it with rexy rex install\n" })
     print("ok    state in ${state_root()}\n")
     let ready = false
     for w in worker_views(true)? {
@@ -451,23 +210,29 @@ fn doctor() -> u8 needs { Os } fails { Oops } {
     if ok { 0 } else { 1 }
 }
 
-fn configure(rest: Vec<str>) needs { Os } fails { Oops } {
-    let c = load_config()?
-    if rest.len() == 0 { workers(false)?; return }
-    if rest.len() == 3 && rest[0] == "set" { c.set(rest[1], rest[2])? }
-    else if rest.len() == 2 && rest[0] == "unset" {
-        if rest[1].contains(".") { c.set(rest[1], "")? } else { let name = rest[1].clone(); c.workers.retain { w => w.name != name } }
-    } else { fail Oops { text: "Use config set WORKER.FIELD VALUE, or config unset WORKER[.FIELD]" } }
-    save_config(c)?
-    workers(false)?
+@derive(std.Json, Eq, Show)
+struct ConfigView { layout: str, workers: Vec<WorkerView> }
+
+fn show_config(c: Config) needs { Os } fails { Oops } {
+    print("${std.json.encode_pretty(ConfigView { layout: pick([c.layout.clone(), "panes"]), workers: worker_views(false)? })}\n")
 }
 
-fn worktree(rest: Vec<str>, a: Args) needs { Os } fails { Oops } {
-    let here = cwd()
+fn configure(rest: Vec<str>) needs { Os } fails { Oops } {
+    let c = load_config()?
+    if rest.len() == 0 { show_config(c)?; return }
+    if rest.len() == 3 && rest[0] == "set" { c.set(rest[1], rest[2])? }
+    else if rest.len() == 2 && rest[0] == "unset" {
+        if rest[1].contains(".") || rest[1] == "layout" { c.set(rest[1], "")? } else { let name = rest[1].clone(); c.workers.retain { w => w.name != name } }
+    } else { fail Oops { text: "Use config set WORKER.FIELD VALUE, config set layout panes|board, or config unset WORKER[.FIELD]" } }
+    save_config(c)?
+    show_config(c)?
+}
+
+/// `wt NAME`, `wt list` or `wt cleanup NAME`, for the repository around `here`.
+fn worktree(rest: Vec<str>, here: str, from: str, force: bool) -> str needs { Os } fails { Oops } {
     let repo = rexy.git.repo(here) ?? { fail Oops { text: "$here is not in a git repository" } }
     if rest.len() == 1 && rest[0] == "list" {
-        print(run(["git", "-C", repo.main.clone(), "worktree", "list"], "", 20).out)
-        return
+        return run(["git", "-C", repo.main.clone(), "worktree", "list"], "", 20).out
     }
     if rest.len() == 2 && rest[0] == "cleanup" {
         let path = rexy.git.folder(repo, rest[1])
@@ -475,19 +240,24 @@ fn worktree(rest: Vec<str>, a: Args) needs { Os } fails { Oops } {
             let job = load_job(id) ?? { continue }
             if job.dir == path && host_alive(id) { fail Oops { text: "Job $id still uses $path" } }
         }
-        rexy.git.remove(repo, rest[1], a.on("force"))?
-        return
+        rexy.git.remove(repo, rest[1], force)?
+        return ""
     }
     if rest.len() != 1 { fail Oops { text: "Use wt NAME, wt list or wt cleanup NAME" } }
-    print("${rexy.git.create(repo, rest[0], pick([a.get("from"), "HEAD"]))?}\n")
+    "${rexy.git.create(repo, rest[0], pick([from.clone(), "HEAD"]))?}\n"
+}
+
+/// The folder of the skill that belongs to this program.
+fn skill_dir() -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let real = me()?
+    let source = std.path.join(std.path.parent(std.path.parent(real) ?? "") ?? "", "skills/rexy")
+    if !exists(std.path.join(source, "SKILL.md")) { fail Oops { text: "No bundled skill at $source" } }
+    source
 }
 
 /// Links the bundled skill for Claude Code and Codex. An existing skill of that name is left alone.
 fn install_skill() needs { Os } fails { Oops } {
-    let me = std.sys.Process.self_path() catch { e => fail Oops { text: "Cannot find the rexy program: $e" } }
-    let real = std.sys.Fs.resolve(me) ?? me.clone()
-    let source = std.path.join(std.path.parent(std.path.parent(real) ?? "") ?? "", "skills/rexy")
-    if !exists(std.path.join(source, "SKILL.md")) { fail Oops { text: "No bundled skill at $source" } }
+    let source = skill_dir()?
     for base in [".claude/skills", ".agents/skills"] {
         let dir = std.path.join(env("HOME"), base)
         let link = std.path.join(dir, "rexy")

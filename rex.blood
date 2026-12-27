@@ -34,5 +34,74 @@ pub fn close(block: str) needs { std.sys.Process } {
     if block != "" { let _ = call(["-s", block.clone(), "block", "close", block.clone()]) }
 }
 
-/// Rex's program status sequence, so the pane shows the worker's state.
-pub fn status_escape(state: str) -> str { "\u{1b}]7501;state=$state:app=rexy\u{1b}\\" }
+const BOARD: str = "dev.rexy.board"
+
+/// Opens a board block right of `parent`. The plugin that `rexy rex install` sets up provides it.
+pub fn board(parent: str, me: str, home: str, focus: bool) -> str needs { std.sys.Process } fails { rexy.Oops } {
+    let options = "{\"bin\":${rexy.js.q(me)},\"home\":${rexy.js.q(home)},\"parent\":${rexy.js.q(parent)}}"
+    let r = call(["block", "new", "-s", parent.clone(), "-b", parent.clone(), "--split", "right", "--focus=$focus", "--label", "rexy", BOARD, options])
+    let block = r.out.trim().clone()
+    if r.code == 0 && block != "" { return block }
+    let types = call(["block", "types"])
+    if types.code == 0 && !types.out.contains("$BOARD ") { fail rexy.Oops { text: "Rex does not know the rexy board. Set it up with rexy rex install" } }
+    fail rexy.Oops { text: "Rex did not open the board: ${r.err}" }
+}
+
+pub fn board_known() -> bool needs { std.sys.Process } { call(["block", "types"]).out.contains("$BOARD ") }
+
+/// Starts a terminal that is in no window, in the session of `parent`.
+pub fn hidden(parent: str, dir: str, label: str, command: Vec<str>) -> str needs { std.sys.Process } fails { rexy.Oops } {
+    let words: Vec<str> = []
+    for part in command { words.push(rexy.js.q(part)) }
+    let args = "{\"flavor\":\"com.superlogical.terminal.shell\",\"label\":${rexy.js.q(label)},\"options\":{\"cwd\":${rexy.js.q(dir)},\"command\":[${std.text.join(words, ",")}],\"size\":{\"columns\":100,\"rows\":30}}}"
+    let r = call(["api", "call", "-s", parent.clone(), "session.new_block", args])
+    let block = rexy.js.text(rexy.js.parse(r.out), "block_id")
+    if r.code != 0 || block == "" { fail rexy.Oops { text: "Rex did not start a terminal: ${r.err}" } }
+    block
+}
+
+/// Moves a terminal into view below `anchor`, or out of every window.
+pub fn place(block: str, anchor: str, visible: bool) needs { std.sys.Process } fails { rexy.Oops } {
+    let r = if visible {
+        call(["api", "call", "-s", block.clone(), "session.move_block", "{\"block_id\":${rexy.js.q(block)},\"anchor_block_id\":${rexy.js.q(anchor)},\"direction\":\"vertical\",\"side\":\"after\"}"])
+    } else {
+        call(["api", "call", "-s", block.clone(), "session.detach_block", "{\"block_id\":${rexy.js.q(block)}}"])
+    }
+    if r.code != 0 { fail rexy.Oops { text: "Rex did not move the terminal: ${r.err}" } }
+}
+
+fn b64(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+/// One line without control characters, short enough for the status protocol.
+pub fn status_line(text: str) -> str {
+    let line = rexy.clean(text).replace("\n", " ").replace("\t", " ").trim().clone()
+    if line.len() <= 200 { return line }
+    let bytes = std.bytes.of_str(line)
+    let end: u64 = 197
+    // Never cuts a character in half.
+    while end > 0 && (bytes.view_of()[end] & 0xC0) == 0x80 { end -= 1 }
+    "${line[0..end]}..."
+}
+
+/// Rex's program status protocol (OSC 7501), which tabs and notifications show. `kind` says what a
+/// blocked worker waits for.
+pub fn status_escape(state: str, kind: str, message: str) -> str {
+    let why = if kind == "" { "" } else { ":kind=$kind" }
+    let line = status_line(message)
+    let said = if line == "" { "" } else { ":msg=${b64(line)}" }
+    "\u{1b}]7501;state=$state$why:app=rexy$said\u{1b}\\"
+}
+
+/// Rex's program resume protocol (OSC 7577): after a restart Rex runs `argv` again in this terminal.
+/// An empty `argv` takes the report back. `token` proves that the report is ours.
+pub fn resume_escape(pid: u64, seconds: i64, argv: Vec<str>, token: str) -> str {
+    let words: Vec<str> = []
+    for a in argv { words.push(b64(a)) }
+    let what = if argv.len() == 0 { "clear=1" } else { "argv=${std.text.join(words, ",")}" }
+    let body = "pid=$pid:time=$seconds:$what"
+    let signed = std.bytes.of_str("$body:$token")
+    "\u{1b}]7577;$body:mac=${std.enc.hex_32(std.crypto.sha256(signed.view_of()))}\u{1b}\\"
+}

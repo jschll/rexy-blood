@@ -76,7 +76,7 @@ test "arguments" {
 }
 
 test "config: named workers need a base and keep other fields" {
-    let c = rexy.Config { workers: [] }
+    let c = rexy.Config { workers: [], layout: "" }
     assert (try c.set("opus.model", "m")).is_err()
     c.set("opus.use", "claude")?
     c.set("opus.model", "m")?
@@ -108,4 +108,42 @@ test "records survive a round trip" {
     s.asks.push(rexy.Ask { id: "r1", kind: .Permission, title: "t", detail: "", questions: [], native: "\"q\"", method: "m", payload: "{}" })
     assert std.json.decode<rexy.State>(std.json.encode(s))? == s
     assert std.json.decode<rexy.Job>(std.json.encode(job()))? == job()
+}
+
+test "resume reports match the examples of the protocol" {
+    let token = "dummy-token-replace-me"
+    let a = rexy.rex.resume_escape(74877, 1795543200, ["nvim", "-S", "/home/user/.local/state/nvim/sessions/8f2c1d.vim"], token)
+    assert a.contains(":mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b")
+    assert rexy.rex.resume_escape(74877, 1795543200, [], token).contains("clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93")
+}
+
+test "status reports carry one clean, short line" {
+    assert rexy.rex.status_escape("done", "", "") == "\u{1b}]7501;state=done:app=rexy\u{1b}\\"
+    assert rexy.rex.status_escape("blocked", "permission", "Upgraded 12 packages").contains(":kind=permission:app=rexy:msg=VXBncmFkZWQgMTIgcGFja2FnZXM=")
+    assert rexy.rex.status_line("a\nb\u{1b}c") == "a bc"
+    let long = rexy.rex.status_line("ü".repeat(150))
+    assert long.ends_with("ü...") && long.len() <= 200
+}
+
+test "rexy's lines in init.lua come and go without touching the rest" {
+    let mine = "rex.bind(\"a\", \"b\")\n"
+    let with = "$mine${rexy.plugin.block("/x/rexy")}-- after\n"
+    assert rexy.plugin.without(with)? == "$mine-- after\n"
+    assert rexy.plugin.without(mine)? == mine
+    assert (try rexy.plugin.without("-- >>> rexy >>>\nrest")).is_err()
+    assert (try rexy.plugin.without("rest\n-- <<< rexy <<<")).is_err()
+}
+
+test "the board puts what needs a person first" {
+    assert rexy.urgency("blocked") < rexy.urgency("failed") && rexy.urgency("failed") < rexy.urgency("working") && rexy.urgency("working") < rexy.urgency("done")
+}
+
+test "layout setting" {
+    let c = rexy.Config { workers: [], layout: "" }
+    c.set("layout", "board")?
+    assert c.layout == "board"
+    assert (try c.set("layout", "tabs")).is_err()
+    assert !rexy.keeps_env(.Codex, "OSC7577_TOKEN")
+    // Without its pane a worker gets no MCP tools, even if a client drops REXY_WORKER.
+    assert !rexy.keeps_env(.Codex, "REX_BLOCK")
 }

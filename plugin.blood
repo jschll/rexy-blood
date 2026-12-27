@@ -1,0 +1,83 @@
+/// Adds rexy to Rex's configuration: the board's block type, two palette commands, and the rule that
+/// lets Rex continue workers after it restarts. Only the marked lines in `init.lua` are ever touched.
+namespace rexy.plugin
+
+const FIRST: str = "-- >>> rexy >>>"
+const LAST: str = "-- <<< rexy <<<"
+
+pub fn block(program: str) -> str {
+    let bin = rexy.js.q(program)
+    "$FIRST
+-- Managed by `rexy rex install`; `rexy rex uninstall` removes it.
+rex.plugin { name = \"rexy\", module = \"rexy\" }
+-- Without rexy's folder the rest of this file still loads.
+do
+  local found, palette = pcall(require, \"rexy.palette\")
+  if found then palette.setup($bin) end
+end
+rex.set(\"resume.trust.rexy\", { command = { $bin, \"host\", rex.match.name } })
+$LAST
+"
+}
+
+/// `config` without rexy's lines. Fails when only one of the two marks is there.
+pub fn without(config: str) -> str fails { rexy.Oops } {
+    let a = config.split_once(FIRST) ?? {
+        if config.contains(LAST) { fail rexy.Oops { text: "init.lua has the end of rexy's lines but not their start. Remove them by hand" } }
+        return config.clone()
+    }
+    let b = a.after.split_once(LAST) ?? { fail rexy.Oops { text: "init.lua has the start of rexy's lines but not their end. Remove them by hand" } }
+    let rest = if b.after.starts_with("\n") { b.after[1..b.after.len()].clone() } else { b.after.clone() }
+    "${a.before}$rest"
+}
+
+fn config_dir() -> str needs { std.sys.Env } {
+    let own = rexy.env("REX_CONFIG")
+    if own != "" { return std.path.parent(own) ?? "/" }
+    let base = rexy.env("XDG_CONFIG_HOME")
+    std.path.join(if base != "" { base } else { std.path.join(rexy.env("HOME"), ".config") }, "rex")
+}
+
+pub fn run(what: str) needs { rexy.Os } fails { rexy.Oops } {
+    if what != "install" && what != "uninstall" { fail rexy.Oops { text: "Use rex install or rex uninstall" } }
+    let dir = config_dir()
+    let named = pick_file(dir)
+    // The file may be a link into someone's dotfiles. Its target is replaced, not the link.
+    let file = std.sys.Fs.resolve(named) ?? named.clone()
+    let link = std.path.join(dir, "rexy")
+    let existed = rexy.exists(file)
+    if !existed && (std.sys.Fs.read_link(named) ?? "") != "" { fail rexy.Oops { text: "$named is a link to nothing" } }
+    // A file that cannot be read must never count as empty, because it is written back.
+    let before = if existed { std.sys.Fs.read_text(file) catch { _ => fail rexy.Oops { text: "Cannot read $file as UTF-8 text, so it stays as it is" } } } else { "" }
+    let bare = without(before)?
+    let target = std.sys.Fs.read_link(link) ?? ""
+    let program = rexy.me()?
+    let source = std.path.join(std.path.parent(std.path.parent(program) ?? "") ?? "", "rex")
+    if what == "install" {
+        if !rexy.exists(std.path.join(source, "palette.lua")) { fail rexy.Oops { text: "No Rex files at $source" } }
+        if target != source && (target != "" || rexy.exists(link)) { fail rexy.Oops { text: "$link already exists. Move it away first" } }
+        rexy.make_dir(dir)?
+        if target == "" { std.sys.Fs.symlink(source, link) catch { e => fail rexy.Oops { text: "Cannot link $link: $e" } } }
+        if before != "" && bare == before { rexy.save("$file.before-rexy", before)? }
+        let gap = if bare == "" || bare.ends_with("\n") { "" } else { "\n" }
+        rexy.save(file, "$bare$gap${block(program)}")?
+    } else {
+        if existed { rexy.save(file, bare)? }
+    }
+    let check = rexy.run(["rex", "config", "check", file.clone()], "", 20)
+    if check.code != 0 {
+        if !existed { std.sys.Fs.remove(file) ?? () } else { rexy.save(file, before)? }
+        if what == "install" && target == "" { std.sys.Fs.remove(link) ?? () }
+        fail rexy.Oops { text: "Rex refuses the changed config, so it is as before: ${check.err}" }
+    }
+    if what == "uninstall" && target == source { std.sys.Fs.remove(link) ?? () }
+    let reload = rexy.run(["rex", "config", "reload"], "", 20)
+    if reload.code != 0 { fail rexy.Oops { text: "$file is changed, but Rex did not reload it: ${reload.err}" } }
+    let done = if what == "install" { "installed in" } else { "removed from" }
+    std.sys.Stdio.eprintln("rexy: $done $file")
+}
+
+fn pick_file(dir: str) -> str needs { std.sys.Env } {
+    let own = rexy.env("REX_CONFIG")
+    if own != "" { own } else { std.path.join(dir, "init.lua") }
+}

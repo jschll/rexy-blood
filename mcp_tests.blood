@@ -1,0 +1,65 @@
+namespace rexy.mcp.tests
+
+fn one(r: rexy.mcp.Reply) -> std.json.Value {
+    match r {
+        .Send { lines } => { assert lines.len() == 1; rexy.js.parse(lines[0]) },
+        _ => { assert false; std.json.Value.Null },
+    }
+}
+
+const NEW: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+test "handshake clients get their version, or the newest one that has a handshake" {
+    let a = one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}", true))
+    assert rexy.js.text(a, "result.protocolVersion") == "2025-06-18" && rexy.js.has(a, "result.instructions")
+    let b = one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}", true))
+    assert rexy.js.text(b, "result.protocolVersion") == "2025-11-25"
+    assert rexy.js.raw(one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}", true)), "result") == "{}"
+}
+
+test "2026-07-28: discovery, versions and required metadata" {
+    let a = one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":\"d\",\"method\":\"server/discover\",\"params\":{$NEW}}", true))
+    assert rexy.js.text(a, "result.resultType") == "complete" && rexy.js.raw(a, "result.supportedVersions") == "[\"2026-07-28\"]" && rexy.js.has(a, "result.ttlMs")
+    let b = one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1900-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}", true))
+    assert rexy.js.raw(b, "error.code") == "-32022" && rexy.js.has(b, "error.data.supported")
+    let c = one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}", true))
+    assert rexy.js.raw(c, "error.code") == "-32602"
+}
+
+test "every tool has a valid schema; without a Rex pane there are none" {
+    let tools = rexy.js.list(rexy.js.parse(rexy.mcp.tool_list()), "")
+    assert tools.len() == 14
+    for t in tools {
+        assert rexy.js.text(t, "inputSchema.type") == "object" && rexy.js.text(t, "description") != ""
+        for k in rexy.js.list(t, "inputSchema.required") { assert rexy.js.has(rexy.js.at(t, "inputSchema.properties"), rexy.js.text(k, "")) }
+    }
+    let none = one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", false))
+    assert rexy.js.raw(none, "result.tools") == "[]"
+    let call = one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"status\"}}", false))
+    assert rexy.js.raw(call, "error.code") == "-32602"
+}
+
+test "wrong arguments are named, never dropped" {
+    let miss = fn_misfit("launch", "{\"worker\":\"pi\"}")
+    assert miss == "launch needs task"
+    assert fn_misfit("launch", "{\"worker\":\"pi\",\"task\":\"x\",\"approval\":\"ask\"}").contains("no argument")
+    assert fn_misfit("launch", "{\"worker\":\"pi\",\"task\":\"x\",\"approvals\":\"never\"}").contains("must be one of")
+    assert fn_misfit("launch", "{\"worker\":\"pi\",\"task\":\"x\",\"trust\":\"yes\"}").contains("type boolean")
+    assert fn_misfit("wait", "{\"jobs\":\"a\"}").contains("type array")
+    assert fn_misfit("wait", "{\"jobs\":[1]}").contains("strings")
+    assert fn_misfit("wait", "{\"jobs\":[\"a\"],\"timeout\":-1}").contains("integer")
+    assert fn_misfit("wait", "{\"jobs\":[\"a\"],\"timeout\":5}") == ""
+    assert fn_misfit("wait", "{\"jobs\":[]}").contains("empty")
+    assert fn_misfit("wt", "{\"action\":\",\"}").contains("must be one of")
+    assert fn_misfit("nope", "{}").starts_with("Unknown tool")
+}
+
+fn fn_misfit(name: str, args: str) -> str { rexy.mcp.misfit(name, rexy.js.parse(args)) }
+
+test "notifications get no answer; broken input gets an error" {
+    match rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", true) { .Send { lines } => assert lines.len() == 0, _ => assert false }
+    match rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"7\"}}", true) { .Cancel { id } => assert id == "\"7\"", _ => assert false }
+    assert rexy.js.raw(one(rexy.mcp.read("{oops", true)), "error.code") == "-32700"
+    assert rexy.js.raw(one(rexy.mcp.read("[]", true)), "error.code") == "-32600"
+    assert rexy.js.raw(one(rexy.mcp.read("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}", true)), "error.code") == "-32601"
+}

@@ -129,7 +129,10 @@ class Bench:
         shutil.rmtree(os.path.join(self.root, "blocks"), ignore_errors=True)
         for pid in self.worker_pids():
             if running(pid):
-                os.kill(pid, signal.SIGKILL)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         shutil.rmtree(self.root, ignore_errors=True)
 
 
@@ -169,8 +172,9 @@ def panes_stack_below_the_first(t):
 @case
 def worker_environment(t):
     t.env.update(ANTHROPIC_API_KEY="secret", CLAUDECODE="1")
-    t.wait(t.launch())
-    assert t.log("env") == [{}], t.log("env")
+    job = t.launch()
+    t.wait(job)
+    assert t.log("env") == [{}] and t.log("job") == [job], t.log("env")
 
 
 @each(KINDS)
@@ -732,6 +736,115 @@ def install_skill(t):
     for base in (".claude", ".agents"):
         assert os.path.exists(os.path.join(t.root, "home", base, "skills/rexy/SKILL.md"))
     assert "already" in t.rexy("install-skill")
+
+
+class Mcp:
+    """A client that speaks one JSON-RPC message a line, with either era of the protocol."""
+
+    META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
+
+    def __init__(self, t, modern=False, **env):
+        self.proc = subprocess.Popen([REXY, "mcp"], cwd=t.repo, env={**t.env, **env}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.modern, self.count, self.seen = modern, 0, []
+        if not modern:
+            hello = self.ask("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            assert hello["result"]["protocolVersion"] == "2025-11-25", hello
+            self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def write(self, message):
+        self.proc.stdin.write(json.dumps(message) + "\n")
+        self.proc.stdin.flush()
+
+    def start(self, method, params, meta=None):
+        self.count += 1
+        if self.modern or meta:
+            params = {**params, "_meta": {**(self.META if self.modern else {}), **(meta or {})}}
+        self.write({"jsonrpc": "2.0", "id": self.count, "method": method, "params": params})
+        return self.count
+
+    def finish(self, id):
+        while True:
+            for m in self.seen:
+                if m.get("id") == id:
+                    self.seen.remove(m)
+                    return m
+            line = self.proc.stdout.readline()
+            assert line, "the server ended"
+            self.seen.append(json.loads(line))
+
+    def ask(self, method, params):
+        return self.finish(self.start(method, params))
+
+    def tool(self, name, bad=False, **args):
+        r = self.ask("tools/call", {"name": name, "arguments": args})["result"]
+        text = r["content"][0]["text"]
+        assert r["isError"] == bad, text
+        return text
+
+    def end(self):
+        self.proc.stdin.close()
+        assert self.proc.wait(5) == 0
+
+
+@case
+def mcp_from_launch_to_result(t):
+    t.env["FAKE_SCENARIO"] = "ask"
+    m = Mcp(t)
+    names = [x["name"] for x in m.ask("tools/list", {})["result"]["tools"]]
+    assert {"launch", "wait", "result", "approve", "help"} <= set(names), names
+    assert "no argument" in m.tool("launch", bad=True, worker="claude", task="x", approval="ask")
+    assert "no saved trust" in m.tool("launch", bad=True, worker="claude", task="x")
+    job = json.loads(m.tool("launch", worker="claude", task="Do it", label="A", trust=True))["id"]
+    v = json.loads(m.tool("wait", jobs=[job], timeout=20))
+    assert v["outcome"] == "needs_you" and "make install" in json.dumps(v["jobs"][0]["asks"]), v
+    assert "payload" not in json.dumps(v), "the provider's raw data stays inside"
+    ask = v["jobs"][0]["asks"][0]["id"]
+    assert "no open request" in m.tool("approve", bad=True, job=job, request="r9")
+    # A wait does not hold up the approval that ends it.
+    slow = t.launch(scenario="deaf")
+    waiting = m.start("tools/call", {"name": "wait", "arguments": {"jobs": [slow], "timeout": 30}})
+    m.tool("approve", job=job, request=ask)
+    v = json.loads(m.tool("wait", jobs=[job], timeout=20))
+    assert v["outcome"] == "done", v
+    assert "Report: allowed" in m.tool("result", job=job)
+    m.tool("cancel", job=slow)
+    assert json.loads(m.finish(waiting)["result"]["content"][0]["text"])["jobs"][0]["status"] == "cancelled"
+    assert [j["id"] for j in json.loads(m.tool("status"))] == sorted([job, slow])
+    assert "Delegate with rexy" in m.tool("help")
+    m.end()
+
+
+@case
+def mcp_of_2026(t):
+    m = Mcp(t, modern=True)
+    found = m.ask("server/discover", {})["result"]
+    assert found["supportedVersions"] == ["2026-07-28"] and found["resultType"] == "complete", found
+    t.env["FAKE_SCENARIO"] = "listen"
+    job = t.launch(scenario="listen")
+    r = m.ask("tools/call", {"name": "wait", "arguments": {"jobs": [job], "timeout": 1}})["result"]
+    assert r["resultType"] == "complete" and "timeout" in r["content"][0]["text"], r
+    # A cancelled wait gets no answer, and the server goes on.
+    waiting = m.start("tools/call", {"name": "wait", "arguments": {"jobs": [job], "timeout": 2}})
+    m.write({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": waiting}})
+    time.sleep(2.5)
+    m.tool("cancel", job=job)
+    assert not [x for x in m.seen if x.get("id") == waiting], m.seen
+    m.end()
+
+
+@case
+def mcp_offers_nothing_outside_rex_or_in_a_worker(t):
+    for env in ({"REX_BLOCK": ""}, {"REX_BLOCK": "block:gone"}, {"REXY_WORKER": "job"}):
+        m = Mcp(t, **env)
+        assert m.ask("tools/list", {})["result"]["tools"] == []
+        assert "error" in m.ask("tools/call", {"name": "status", "arguments": {}})
+        m.end()
+
+
+@case
+def board_layout_needs_the_plugin(t):
+    assert "rexy rex install" in (t.rexy("launch", "-w", "claude", "-t", "x", "--trust", "--layout", "board", code=2) or t.err)
+    assert json.loads(t.rexy("ls"))[0]["status"] == "failed"
 
 
 def attempt(name, fn):

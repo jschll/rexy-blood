@@ -1,0 +1,311 @@
+/// `rexy mcp`: the same operations as typed tools, over stdio, for one agent in a Rex pane.
+///
+/// One loop reads requests and answers them in order. Only `wait` takes long, so open waits are kept
+/// aside and looked at between requests: an agent can approve something while it waits. Both eras of
+/// the protocol are served: the `initialize` handshake up to 2025-11-25, and 2026-07-28, where every
+/// request names its version in `_meta`.
+namespace rexy.mcp
+
+const MODERN: str = "2026-07-28"
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const CLIENT_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+const SERVER: str = "{\"name\":\"rexy\",\"version\":\"0.2.0\"}"
+const GUIDE: str = "Delegate bounded tasks to other coding agents (Claude Code, Codex, OpenCode, Pi) in Rex. Call help once before the first launch. Approvals, questions and trust are the user's to decide."
+
+/// A `wait` that has not been answered yet.
+struct Waiting { id: str, modern: bool, token: str, jobs: Vec<str>, started: i64, until: i64, next: i64, beats: u64 }
+
+/// What one request leads to.
+pub enum Reply {
+    /// Lines to write now, possibly none.
+    Send { lines: Vec<str> }
+    /// A tool call that passed every check of its form.
+    Call { id: str, modern: bool, token: str, name: str, args: std.json.Value }
+    Cancel { id: str }
+}
+
+fn send(line: str) -> Reply { Reply.Send { lines: [line.clone()] } }
+
+pub fn failure(id: str, code: i64, message: str, data: str) -> str {
+    let extra = if data == "" { "" } else { ",\"data\":$data" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${rexy.js.q(message)}$extra}}"
+}
+
+/// `fields` are the result's own members, without braces.
+pub fn success(id: str, modern: bool, fields: str) -> str {
+    let head = if modern { "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$SERVER}" } else { "" }
+    let comma = if head != "" && fields != "" { "," } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$head$comma$fields}}"
+}
+
+pub fn tool_text(id: str, modern: bool, text: str, bad: bool) -> str {
+    success(id, modern, "\"content\":[{\"type\":\"text\",\"text\":${rexy.js.q(text)}}],\"isError\":$bad")
+}
+
+/// One tool. `props` and `must` are the members of its input schema.
+struct Tool { name: str, about: str, props: str, must: str, reads: bool, destroys: bool }
+
+const JOB: str = "\"job\":{\"type\":\"string\",\"description\":\"Job id\"}"
+const REQUEST: str = "\"request\":{\"type\":\"string\",\"description\":\"id of an entry in the job's asks\"}"
+
+fn tools() -> Vec<Tool> {
+    [
+        Tool {
+            name: "launch", about: "Start a worker on a task and return its job at once. Collect it with wait and result.",
+            props: "\"worker\":{\"type\":\"string\",\"description\":\"claude, codex, opencode, pi or a saved worker; see workers\"},\"task\":{\"type\":\"string\",\"description\":\"The whole brief. The worker sees nothing else of this conversation: goal, files, what is out of scope, how to check it\"},\"label\":{\"type\":\"string\",\"description\":\"Two or three words for the pane or board\"},\"dir\":{\"type\":\"string\",\"description\":\"Working folder; default is this server's\"},\"model\":{\"type\":\"string\",\"description\":\"Only when the user or a playbook names one\"},\"effort\":{\"type\":\"string\",\"description\":\"Only when the user or a playbook names one\"},\"approvals\":{\"type\":\"string\",\"enum\":[\"auto\",\"ask\"]},\"layout\":{\"type\":\"string\",\"enum\":[\"panes\",\"board\"],\"description\":\"A pane of its own, or out of sight and on the board; default is the user's setting\"},\"worktree\":{\"type\":\"boolean\",\"description\":\"Give it its own git worktree and branch rexy/JOB\"},\"from\":{\"type\":\"string\",\"description\":\"Start of the worktree's branch; default HEAD\"},\"trust\":{\"type\":\"boolean\",\"description\":\"Accept a folder the worker's CLI does not trust yet. Only for the user's own project\"},\"trust_hooks\":{\"type\":\"boolean\",\"description\":\"Run the project's own hooks and plugins. Only if the user agreed\"}",
+            must: "\"worker\",\"task\"", reads: false, destroys: true,
+        },
+        Tool {
+            name: "wait", about: "Wait until all jobs are done, or one needs a decision or fails. outcome is done, needs_you, failed, usage_limit or timeout. On timeout the workers still work: call it again.",
+            props: "\"jobs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"Seconds, default 50. Stay below your client's limit for a tool call\"}",
+            must: "\"jobs\"", reads: true, destroys: false,
+        },
+        Tool { name: "result", about: "The finished job's report. Closes the worker unless keep.", props: "$JOB,\"keep\":{\"type\":\"boolean\",\"description\":\"Leave the worker open for more messages\"}", must: "\"job\"", reads: false, destroys: false },
+        Tool { name: "status", about: "One job, or without job every job this pane launched.", props: "$JOB,\"all\":{\"type\":\"boolean\",\"description\":\"Jobs of all panes\"}", must: "", reads: true, destroys: false },
+        Tool { name: "send", about: "A further message. A busy worker gets it after its current turn.", props: "$JOB,\"text\":{\"type\":\"string\"}", must: "\"job\",\"text\"", reads: false, destroys: true },
+        Tool { name: "approve", about: "Allow one request, once. Only what the user has allowed.", props: "$JOB,$REQUEST", must: "\"job\",\"request\"", reads: false, destroys: true },
+        Tool { name: "deny", about: "Decline one request.", props: "$JOB,$REQUEST", must: "\"job\",\"request\"", reads: false, destroys: false },
+        Tool { name: "answer", about: "Answer a worker's question with the user's words.", props: "$JOB,$REQUEST,\"values\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"description\":\"One value per question, in order\"}", must: "\"job\",\"request\",\"values\"", reads: false, destroys: false },
+        Tool { name: "resume", about: "Continue a job whose worker stopped, or a finished one with text.", props: "$JOB,\"text\":{\"type\":\"string\",\"description\":\"Next message; needed when its last turn is finished\"},\"trust_hooks\":{\"type\":\"boolean\",\"description\":\"Only if the user agreed\"}", must: "\"job\"", reads: false, destroys: true },
+        Tool { name: "cancel", about: "End a job for good. Its files and worktree stay.", props: "$JOB", must: "\"job\"", reads: false, destroys: true },
+        Tool { name: "workers", about: "Workers and their defaults. check asks each CLI whether it is signed in.", props: "\"check\":{\"type\":\"boolean\"}", must: "", reads: true, destroys: false },
+        Tool { name: "playbooks", about: "The user's saved ways to delegate, or one of them in full. Look before you delegate.", props: "\"name\":{\"type\":\"string\"},\"dir\":{\"type\":\"string\"}", must: "", reads: true, destroys: false },
+        Tool {
+            name: "wt", about: "Git worktrees: list, create or cleanup. cleanup refuses to lose work unless force.",
+            props: "\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"create\",\"cleanup\"]},\"name\":{\"type\":\"string\",\"description\":\"Branch, such as rexy/JOB\"},\"from\":{\"type\":\"string\"},\"dir\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\",\"description\":\"Throw work away. Only if the user agreed\"}",
+            must: "\"action\"", reads: false, destroys: true,
+        },
+        Tool { name: "help", about: "How to delegate with rexy: briefs, decisions, playbooks. Commands there match these tools.", props: "", must: "", reads: true, destroys: false },
+    ]
+}
+
+fn Tool.schema(t: Tool) -> str { "{\"type\":\"object\",\"properties\":{${t.props}},\"required\":[${t.must}],\"additionalProperties\":false}" }
+
+pub fn tool_list() -> str {
+    let out: Vec<str> = []
+    for t in tools() {
+        out.push("{\"name\":\"${t.name}\",\"description\":${rexy.js.q(t.about)},\"inputSchema\":${t.schema()},\"annotations\":{\"readOnlyHint\":${t.reads},\"destructiveHint\":${t.destroys},\"openWorldHint\":${t.name == "launch"}}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// What is wrong with a call's arguments, or empty. A misspelt argument must not be dropped in
+/// silence, because it may be the one that asks for care.
+pub fn misfit(name: str, args: std.json.Value) -> str {
+    for t in tools() {
+        if t.name != name { continue }
+        let schema = rexy.js.parse(t.schema())
+        for key in rexy.js.list(schema, "required") {
+            let k = rexy.js.text(key, "")
+            if !rexy.js.has(args, k) { return "$name needs $k" }
+        }
+        for key in rexy.js.keys(args) {
+            let rule = rexy.js.at(schema, "properties").get(key) ?? { return "$name has no argument ${rexy.js.q(key)}" }
+            let value = args.get(key) ?? std.json.Value.Null
+            let kind = rexy.js.text(rule, "type")
+            let fits = match kind {
+                "string" => value.is_str(), "boolean" => value.is_bool(), "integer" => value.as_u64() is .Some, "array" => value.is_array(), _ => false,
+            }
+            if !fits { return "$key must be of type $kind" }
+            if kind == "array" && rexy.js.has(rule, "minItems") && rexy.js.list(value, "").len() == 0 { return "$key must not be empty" }
+            if kind == "array" { for item in rexy.js.list(value, "") { if !item.is_str() { return "$key must hold strings" } } }
+            let choices = rexy.js.list(rule, "enum")
+            let known = choices.len() == 0
+            for c in choices { if rexy.js.text(c, "") == rexy.js.text(value, "") { known = true } }
+            if !known { return "$key must be one of ${rexy.js.raw(rule, "enum")}" }
+        }
+        return ""
+    }
+    "Unknown tool: $name"
+}
+
+/// Decides everything about a message that needs no job. `open` says whether tools are offered.
+pub fn read(line: str, open: bool) -> Reply {
+    let v = std.json.decode<std.json.Value>(line) ?? { return send(failure("null", -32700, "Parse error", "")) }
+    let method = rexy.js.text(v, "method")
+    let id = rexy.js.raw(v, "id")
+    if !v.is_object() { return send(failure("null", -32600, "Invalid request", "")) }
+    if method == "notifications/cancelled" { return Reply.Cancel { id: rexy.js.raw(v, "params.requestId") } }
+    // Notifications get no answer, and neither do stray responses.
+    if id == "null" || method == "" { return Reply.Send { lines: [] } }
+    let meta = rexy.js.at(v, "params._meta")
+    let version = meta.get(VERSION_KEY) ?? std.json.Value.Null
+    let modern = !version.is_null() || method == "server/discover"
+    if modern {
+        let asked = version.as_str() ?? ""
+        if asked == "" || !(meta.get(CLIENT_KEY) ?? std.json.Value.Null).is_object() { return send(failure(id, -32602, "_meta needs $VERSION_KEY and $CLIENT_KEY", "")) }
+        if asked != MODERN { return send(failure(id, -32022, "Unsupported protocol version", "{\"supported\":[\"$MODERN\"],\"requested\":${rexy.js.q(asked)}}")) }
+    }
+    let guide = if open { ",\"instructions\":${rexy.js.q(GUIDE)}" } else { "" }
+    let cached = if modern { ",\"ttlMs\":3600000,\"cacheScope\":\"private\"" } else { "" }
+    if method == "server/discover" { return send(success(id, true, "\"supportedVersions\":[\"$MODERN\"],\"capabilities\":{\"tools\":{}}$guide$cached")) }
+    if !modern && method == "initialize" {
+        let asked = rexy.js.text(v, "params.protocolVersion")
+        let known = match asked { "2024-11-05" | "2025-06-18" | "2025-11-25" => true, _ => false }
+        return send(success(id, false, "\"protocolVersion\":\"${if known { asked } else { "2025-11-25" }}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":$SERVER$guide"))
+    }
+    if !modern && method == "ping" { return send(success(id, false, "")) }
+    if method == "tools/list" { return send(success(id, modern, "\"tools\":${if open { tool_list() } else { "[]" }}$cached")) }
+    if method != "tools/call" { return send(failure(id, -32601, "Method not found: $method", "")) }
+    let name = rexy.js.text(v, "params.name")
+    let args = rexy.js.at(v, "params.arguments")
+    if args.is_null() { args = rexy.js.parse("{}") }
+    if !open || !args.is_object() { return send(failure(id, -32602, if open { "arguments must be an object" } else { "Unknown tool: $name" }, "")) }
+    let wrong = misfit(name, args)
+    if wrong.starts_with("Unknown tool") { return send(failure(id, -32602, wrong, "")) }
+    if wrong != "" { return send(tool_text(id, modern, wrong, true)) }
+    let token = rexy.js.raw(meta, "progressToken")
+    Reply.Call { id, modern, token: if token == "null" { "" } else { token }, name, args }
+}
+
+fn job_text(id: str) -> str needs { rexy.Os } fails { rexy.Oops } { std.json.encode(rexy.view(id)?.shown()) }
+
+fn strings(args: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in rexy.js.list(args, key) { out.push(rexy.js.text(item, "")) }
+    out
+}
+
+/// Runs one tool other than `wait`.
+fn call(name: str, args: std.json.Value) -> str needs { rexy.Os } fails { rexy.Oops } {
+    let job = rexy.js.text(args, "job")
+    let text = rexy.js.text(args, "text")
+    let ask = rexy.js.text(args, "request")
+    match name {
+        "launch" => {
+            let done = rexy.launch(rexy.Launch {
+                worker: rexy.js.text(args, "worker"), task: rexy.js.text(args, "task"), dir: rexy.js.text(args, "dir"), label: rexy.js.text(args, "label"),
+                model: rexy.js.text(args, "model"), effort: rexy.js.text(args, "effort"), approvals: rexy.js.text(args, "approvals"), layout: rexy.js.text(args, "layout"),
+                worktree: rexy.js.flag(args, "worktree"), from: rexy.js.text(args, "from"), trust: rexy.js.flag(args, "trust"), trust_hooks: rexy.js.flag(args, "trust_hooks"), block: "",
+            })?
+            let note = if done.note == "" { "" } else { "\nNote: ${done.note}" }
+            "${job_text(done.id)?}$note"
+        },
+        "result" => rexy.result(job, rexy.js.flag(args, "keep"))?,
+        "status" => {
+            if job != "" { return job_text(job)? }
+            let out: Vec<rexy.ShownJob> = []
+            for v in rexy.list(if rexy.js.flag(args, "all") { "" } else { rexy.env("REX_BLOCK") }) { out.push(v.shown()) }
+            std.json.encode(out)
+        },
+        "send" => {
+            if text.trim() == "" { fail rexy.Oops { text: "text is empty" } }
+            rexy.order(job, rexy.Order { op: "send", ask: "", text, values: [] })?
+            job_text(job)?
+        },
+        "approve" | "deny" => { rexy.order(job, rexy.Order { op: name.clone(), ask, text: "", values: [] })?; job_text(job)? },
+        "answer" => { rexy.order(job, rexy.Order { op: "answer", ask, text: "", values: strings(args, "values") })?; job_text(job)? },
+        "resume" => { rexy.resume(job, text, rexy.js.flag(args, "trust_hooks"), "")?; job_text(job)? },
+        "cancel" => { rexy.cancel(job)?; job_text(job)? },
+        "workers" => std.json.encode(rexy.worker_views(rexy.js.flag(args, "check"))?),
+        "playbooks" => {
+            let all = rexy.playbooks(folder(args)?)
+            let want = rexy.js.text(args, "name")
+            if want == "" { return std.json.encode(all) }
+            let found = rexy.pick_playbook(all, want) ?? { fail rexy.Oops { text: "No playbook $want applies here" } }
+            rexy.slurp(found.path)
+        },
+        "wt" => {
+            let action = rexy.js.text(args, "action")
+            let which = rexy.js.text(args, "name")
+            if action != "list" && which == "" { fail rexy.Oops { text: "wt $action needs name" } }
+            // `list` as a branch name would otherwise read as the command.
+            if action == "create" && which == "list" { fail rexy.Oops { text: "Pick another name" } }
+            let words: Vec<str> = if action == "list" { ["list"] } else if action == "create" { [which] } else { ["cleanup", which] }
+            let said = rexy.worktree(words, folder(args)?, rexy.js.text(args, "from"), rexy.js.flag(args, "force"))?
+            if said == "" { "ok" } else { said }
+        },
+        "help" => rexy.slurp(std.path.join(rexy.skill_dir()?, "SKILL.md")),
+        _ => fail rexy.Oops { text: "Unknown tool: $name" },
+    }
+}
+
+fn folder(args: std.json.Value) -> str needs { rexy.Os } fails { rexy.Oops } {
+    let want = rexy.js.text(args, "dir")
+    std.sys.Fs.resolve(if want == "" { "." } else { want }) catch { _ => fail rexy.Oops { text: "No folder $want" } }
+}
+
+fn write(line: str) -> bool needs { rexy.Os } {
+    let bytes = std.bytes.of_str("$line\n")
+    try { std.sys.Stdio.write_out(bytes.view_of())?; true } catch { _ => false }
+}
+
+fn outcome(code: u8) -> str { match code { 0 => "done", 10 => "needs_you", 12 => "usage_limit", 124 => "timeout", _ => "failed" } }
+
+/// Looks at one open wait. The answer to it, once there is one.
+fn look(mut w: Waiting) -> Option<str> needs { rexy.Os } {
+    let answer = try {
+        let states: Vec<rexy.Status> = []
+        for id in w.jobs { states.push(rexy.status_now(rexy.load_job(id)?, rexy.load_state(id))) }
+        let now = rexy.now_ms()
+        let code: u8 = rexy.verdict(states) ?? if now >= w.until { 124 } else { 255 }
+        if code == 255 {
+            if w.token != "" && now >= w.next {
+                w.beats += 1
+                w.next = now + 15000
+                let busy: u64 = 0
+                for s in states { if s == .Working || s == .Starting { busy += 1 } }
+                let _ = write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":${w.token},\"progress\":${w.beats},\"message\":\"$busy of ${states.len()} still working, ${(now - w.started) / 1000} s\"}}")
+            }
+            return .None
+        }
+        let jobs: Vec<str> = []
+        for id in w.jobs { jobs.push(job_text(id)?) }
+        tool_text(w.id, w.modern, "{\"outcome\":\"${outcome(code)}\",\"jobs\":[${std.text.join(jobs, ",")}]}", false)
+    } catch { rexy.Oops { text } => tool_text(w.id, w.modern, text, true) }
+    .Some(answer)
+}
+
+/// Whether input arrives on stdin within `ms`.
+fn heard(ms: u64) -> bool needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() ?? { return true }
+    let events: Vec<std.sys.PollEvent> = []
+    let n = try {
+        std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut p, mut events, .Some(ms * 1000000))?
+    } catch { _ => 1u64 }
+    std.sys.Poll.close(mut p) ?? ()
+    n > 0
+}
+
+/// Serves until the client closes stdin. Outside a Rex pane, and inside a worker, it offers nothing:
+/// no tools, no instructions.
+pub fn serve() -> u8 needs { rexy.Os } {
+    let block = rexy.env("REX_BLOCK")
+    let open = block != "" && rexy.env("REXY_WORKER") == "" && rexy.rex.pane(block) == .Open
+    if !open { std.sys.Stdio.eprintln("rexy: no tools offered. They need an open Rex pane in REX_BLOCK, and workers get none") }
+    let rx = std.bytes.Bytes.new()
+    let waits: Vec<Waiting> = []
+    while true {
+        if heard(if waits.len() > 0 { 250 } else { 60000 }) {
+            let n = std.sys.Stdio.read_in(mut rx) ?? 0
+            if n == 0 { return 0 }
+            for line in rexy.take_lines(mut rx) {
+                match read(line, open) {
+                    .Send { lines } => { for l in lines { if !write(l) { return 0 } } },
+                    .Cancel { id } => waits.retain { w => w.id != id },
+                    .Call { id, modern, token, name, args } => {
+                        if name == "wait" {
+                            let now = rexy.now_ms()
+                            let seconds = (args.get("timeout") ?? std.json.Value.Null).as_i64() ?? 50
+                            waits.push(Waiting { id, modern, token, jobs: strings(args, "jobs"), started: now, until: now + std.num.min(seconds, 3600) * 1000, next: now + 15000, beats: 0 })
+                            continue
+                        }
+                        let answer = try { tool_text(id, modern, call(name, args)?, false) } catch { rexy.Oops { text } => tool_text(id, modern, text, true) }
+                        if !write(answer) { return 0 }
+                    },
+                }
+            }
+        }
+        let still: Vec<Waiting> = []
+        for w in std.mem.take(mut waits) {
+            let one = w.clone()
+            match look(mut one) {
+                .Some(answer) => { if !write(answer) { return 0 } },
+                .None => still.push(move one),
+            }
+        }
+        waits = move still
+    }
+    0
+}

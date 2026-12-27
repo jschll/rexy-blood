@@ -28,6 +28,8 @@ pub struct Job {
     worktree: str = ""
     branch: str = ""
     base: str = ""
+    /// Its terminal starts in no window, and the board shows the job.
+    background: bool = false
 }
 
 @derive(std.Json, Copy, Eq, Show)

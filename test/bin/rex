@@ -78,6 +78,12 @@ def main(args):
     if args[:1] == ["version"]:
         print(json.dumps({"rex_version": "fake"}))
         return 0
+    if args[:2] == ["block", "types"]:  # No plugins here. test/native.py covers the board.
+        print("FLAVOR  TITLE")
+        return 0
+    if args[:2] == ["block", "new"]:
+        print("Error: block flavor not found", file=sys.stderr)
+        return 1
     if args[:1] == ["split"]:
         return split(args[1:])
     block = args[-1]

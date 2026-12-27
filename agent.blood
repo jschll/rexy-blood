@@ -22,7 +22,8 @@ pub struct Agent {
     waiting: Map<str, str>
     text: str
     ready: bool
-    epoch: u64
+    /// Names this run of the host in the IDs of its requests.
+    run: str
     /// Paths of each announced Codex file change, because its approval request does not repeat them.
     changes: Map<str, str>
     /// Answers sent into the running Codex turn and not confirmed yet, by request number.
@@ -33,7 +34,7 @@ pub fn Agent.new(job: Job, work: str, resume: str, session: str) -> Agent {
     Agent {
         kind: job.kind, dir: job.dir.clone(), work: work.clone(), model: job.model.clone(), effort: job.effort.clone(),
         approvals: job.approvals.clone(), resume: resume.clone(), session: session.clone(), used: "", account: "",
-        active: false, stopping: false, turn: "", next: 0, asks: 0, waiting: Map.new(), text: "", ready: false, epoch: job.epoch, changes: Map.new(), steered: Map.new(),
+        active: false, stopping: false, turn: "", next: 0, asks: 0, waiting: Map.new(), text: "", ready: false, run: "${job.epoch}", changes: Map.new(), steered: Map.new(),
     }
 }
 
@@ -50,8 +51,8 @@ pub fn Agent.args(a: Agent) -> Vec<str> {
 pub fn Agent.hello(mut a: Agent) -> Step {
     match a.kind {
         .Claude => Step.line("{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\"}}"),
-        .Codex => Step.line(a.call("initialize", "{\"clientInfo\":{\"name\":\"rexy\",\"title\":\"rexy\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true,\"requestAttestation\":false}}")),
-        .Opencode => Step.line(a.call("initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"rexy\",\"version\":\"0.1.0\"}}")),
+        .Codex => Step.line(a.call("initialize", "{\"clientInfo\":{\"name\":\"rexy\",\"title\":\"rexy\",\"version\":\"0.2.0\"},\"capabilities\":{\"experimentalApi\":true,\"requestAttestation\":false}}")),
+        .Opencode => Step.line(a.call("initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"rexy\",\"version\":\"0.2.0\"}}")),
         .Pi => Step.line("{\"id\":\"hello\",\"type\":\"get_state\"}"),
     }
 }
@@ -127,8 +128,8 @@ pub fn Agent.became_ready(mut a: Agent) -> Step {
 pub fn Agent.ask(mut a: Agent, kind: AskKind, title: str, detail: str, move questions: Vec<Question>, native: str, method: str, payload: str) -> Step {
     a.asks += 1
     Step.event(.Asked { ask: Ask {
-        // The epoch keeps an ID from meaning another request after a restart.
-        id: "r${a.epoch}-${a.asks}", kind, title: title.clone(), detail: detail.clone(), questions,
+        // The run keeps an ID from meaning another request after a restart.
+        id: "r${a.run}-${a.asks}", kind, title: title.clone(), detail: detail.clone(), questions,
         native: native.clone(), method: method.clone(), payload: payload.clone(),
     } })
 }

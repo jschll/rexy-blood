@@ -52,3 +52,13 @@ pub fn raw(v: std.json.Value, path: str) -> str { std.json.encode(at(v, path)) }
 
 /// `s` as a JSON string literal.
 pub fn q(s: str) -> str { std.json.encode(s.clone()) }
+
+/// The member names of an object.
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        std.json.Value.Object { keys, .. } => { for i in 0..keys.len() { out.push(keys[i].clone()) } },
+        _ => {},
+    }
+    out
+}

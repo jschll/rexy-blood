@@ -13,7 +13,11 @@ pub struct Worker {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct Config { workers: Vec<Worker> = Vec.new() }
+pub struct Config {
+    workers: Vec<Worker> = Vec.new()
+    /// Where new workers go: `panes`, the default, or `board`.
+    layout: str = ""
+}
 
 pub fn kind_of(name: str) -> Option<Kind> {
     match name { "claude" => .Some(.Claude), "codex" => .Some(.Codex), "opencode" => .Some(.Opencode), "pi" => .Some(.Pi), _ => .None }
@@ -27,7 +31,7 @@ fn config_file() -> str needs { std.sys.Env } { std.path.join(config_root(), "co
 
 pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { Oops } {
     let text = slurp(config_file())
-    if text.trim() == "" { return Config { workers: [] } }
+    if text.trim() == "" { return Config { workers: [], layout: "" } }
     std.json.decode<Config>(text) catch { _ => fail Oops { text: "${config_file()} is not a valid config" } }
 }
 
@@ -46,6 +50,11 @@ pub fn Config.all(c: Config) -> Vec<Worker> {
 
 /// Sets `WORKER.FIELD`; an empty value clears it.
 pub fn Config.set(mut c: Config, key: str, value: str) fails { Oops } {
+    if key == "layout" {
+        if value != "" && value != "panes" && value != "board" { fail Oops { text: "layout must be panes or board" } }
+        c.layout = value.clone()
+        return
+    }
     let parts = key.split(".")
     if parts.len() != 2 { fail Oops { text: "Use WORKER.FIELD, such as claude.model" } }
     let name = parts[0].clone()
